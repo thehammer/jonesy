@@ -32,7 +32,7 @@ crates/jonesy-github/   Source: pull request outcomes as events. Stateless.
   serde names of `Level`, `HoldReason`, `Status`, `Reason` and `EventItem` are
   read back from disk by hosts. Changes are additive, with `#[serde(default)]`;
   `what_is_kept_has_a_stable_shape` pins the shape.
-- **Behaviour changes come with a test** in `tests/delivery.rs` or
+- **Behaviour changes come with a test** in `tests/delivery.rs`,
   `tests/hub.rs` or `tests/lanes.rs`, named as a sentence stating the rule.
 - **A source never names who hears an event.** It reports events and claims;
   the hub routes. It does its own change detection and keeps its own state.

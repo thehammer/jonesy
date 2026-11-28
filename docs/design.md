@@ -53,7 +53,7 @@ flowchart TB
 | Claim expiry, explicit claims, claims from observed actions | Designed |
 | Sink contract, the origin record on a turn | Designed (one host implements a sink privately) |
 | Out-of-process plugin protocol, conformance kit | Designed |
-| Per-actor policy (windows, caps, quiet hours) | Designed; constants today |
+| Per-actor policy and quiet hours | Designed; policy is per lane today |
 | Observers, source gaps, the GitHub vocabulary | Built |
 | Lanes, and a `Policy` per lane (window, hourly budget, loop guard) | Built (`jonesy-core::hub`, `delivery::Policy`) |
 | Followed surfaces: digesters, expectations, append-shaped items | Designed |
