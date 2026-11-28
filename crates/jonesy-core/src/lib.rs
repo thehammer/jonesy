@@ -36,5 +36,5 @@ pub use delivery::{
     Host, Level, Outcome, Reason, Record, Status, Turn,
 };
 pub use event::{Content, Event, EventItem, Facts, Trust};
-pub use hub::{Hub, Signal, Source};
+pub use hub::{Hub, Observed, ObserverId, Signal, Source};
 pub use limits::{DayCount, Limits};
