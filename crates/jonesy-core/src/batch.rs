@@ -66,9 +66,15 @@ pub struct Window {
 }
 
 impl Window {
-    /// When the window closes.
+    /// When the window closes, under the default timing.
     pub fn closes_at(&self) -> i64 {
-        (self.last_ms + WINDOW_QUIET_MS).min(self.first_ms + WINDOW_MAX_MS)
+        self.closes_at_under(WINDOW_QUIET_MS, WINDOW_MAX_MS)
+    }
+
+    /// When the window closes: `quiet_ms` after its last change or `max_ms`
+    /// after its first, whichever is first.
+    pub fn closes_at_under(&self, quiet_ms: i64, max_ms: i64) -> i64 {
+        (self.last_ms + quiet_ms).min(self.first_ms + max_ms)
     }
 }
 
@@ -253,8 +259,8 @@ impl<I> Bucket<I> {
 
     /// Keep at most [`MAX_RIDE_ALONG`] items: the oldest that are not due go
     /// first. A due item is never dropped here.
-    fn trim_ride_alongs(&mut self) {
-        while self.items.len() > MAX_RIDE_ALONG {
+    fn trim_ride_alongs(&mut self, max: usize) {
+        while self.items.len() > max {
             let oldest = self
                 .items
                 .iter()
@@ -277,6 +283,19 @@ impl<I: Item> Bucket<I> {
     /// that must be delivered. Returns whether it changed anything (a repeat
     /// of the subject's newest state does not).
     pub fn add(&mut self, snapshot: I, state: I::State, due: bool, now: i64) -> bool {
+        self.add_keeping(snapshot, state, due, now, MAX_RIDE_ALONG)
+    }
+
+    /// [`add`](Self::add), keeping at most `max_ride_along` items that are
+    /// not due.
+    pub fn add_keeping(
+        &mut self,
+        snapshot: I,
+        state: I::State,
+        due: bool,
+        now: i64,
+        max_ride_along: usize,
+    ) -> bool {
         let changed = match self
             .items
             .iter_mut()
@@ -303,7 +322,7 @@ impl<I: Item> Bucket<I> {
                 true
             }
         };
-        self.trim_ride_alongs();
+        self.trim_ride_alongs(max_ride_along);
         changed
     }
 

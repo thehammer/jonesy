@@ -38,6 +38,42 @@ pub const ACTOR_UNSEEN_MAX_MS: i64 = 90 * limits::DAY_MS;
 
 // ── vocabulary ───────────────────────────────────────────────────────────────
 
+/// The timing and limits one delivery engine runs under. The default is what
+/// suits news an agent may act on (a job finished, a pull request merged). A
+/// lane for something else (a followed terminal, whose digester has already
+/// waited for output to settle) brings its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    /// A batch window closes this long after its last change. Zero delivers
+    /// at the next look at the timers.
+    pub window_quiet_ms: i64,
+    /// A window never stays open longer than this after its first change.
+    pub window_max_ms: i64,
+    /// Event turns allowed per actor per rolling hour.
+    pub max_turns_per_hour: usize,
+    /// Event turns in a row that each caused more event-born work before
+    /// deliveries wait for the user. `u32::MAX` turns the loop guard off.
+    pub chain_limit: u32,
+    /// Held items older than this are dropped.
+    pub hold_max_ms: i64,
+    /// Quiet changes kept without a delivery due: the newest this many
+    /// subjects.
+    pub max_ride_along: usize,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            window_quiet_ms: batch::WINDOW_QUIET_MS,
+            window_max_ms: batch::WINDOW_MAX_MS,
+            max_turns_per_hour: limits::MAX_EVENT_TURNS_PER_HOUR,
+            chain_limit: limits::CHAIN_LIMIT,
+            hold_max_ms: batch::HOLD_MAX_MS,
+            max_ride_along: batch::MAX_RIDE_ALONG,
+        }
+    }
+}
+
 /// How an actor is told about a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -336,6 +372,7 @@ pub fn effective(
 
 /// The delivery engine. See the module docs.
 pub struct Delivery<I: Item> {
+    policy: Policy,
     /// The global switch.
     enabled: bool,
     actors: BTreeMap<String, ActorRecord<I>>,
@@ -363,7 +400,17 @@ impl<I: Item> Delivery<I> {
     /// An engine over what was kept: the global switch and each actor's
     /// record. Messages in flight died with the previous process's queue:
     /// they wait for the session's next turn.
-    pub fn new(enabled: bool, mut actors: BTreeMap<String, ActorRecord<I>>, now: i64) -> Self {
+    pub fn new(enabled: bool, actors: BTreeMap<String, ActorRecord<I>>, now: i64) -> Self {
+        Self::with_policy(enabled, actors, Policy::default(), now)
+    }
+
+    /// [`new`](Self::new), under `policy` instead of the default.
+    pub fn with_policy(
+        enabled: bool,
+        mut actors: BTreeMap<String, ActorRecord<I>>,
+        policy: Policy,
+        now: i64,
+    ) -> Self {
         for actor in actors.values_mut() {
             let bucket = &mut actor.bucket;
             let lost = bucket.take_back(|f| !f.told);
@@ -373,6 +420,7 @@ impl<I: Item> Delivery<I> {
             }
         }
         Self {
+            policy,
             enabled,
             actors,
             closed: HashSet::new(),
@@ -384,6 +432,11 @@ impl<I: Item> Delivery<I> {
             changed: false,
             audits: Vec::new(),
         }
+    }
+
+    /// The timing and limits this engine runs under.
+    pub fn policy(&self) -> Policy {
+        self.policy
     }
 
     /// The global switch.
@@ -657,8 +710,9 @@ impl<I: Item> Delivery<I> {
                 return;
             }
         };
+        let max_ride_along = self.policy.max_ride_along;
         let bucket = &mut self.actor(actor).bucket;
-        if !bucket.add(snapshot, state, due, now) {
+        if !bucket.add_keeping(snapshot, state, due, now, max_ride_along) {
             // Already waiting with this state (a restart's re-check): it keeps
             // its window or hold, and no window opens for it again.
             return;
@@ -712,8 +766,8 @@ impl<I: Item> Delivery<I> {
         let (has_due, chain, chain_held, capped) = (
             record.bucket.has_due(),
             record.limits.chain,
-            record.limits.chain_held(),
-            record.limits.capped(now),
+            record.limits.chain >= self.policy.chain_limit,
+            record.limits.turns_in_hour(now) >= self.policy.max_turns_per_hour,
         );
         if !has_due {
             return false;
@@ -727,7 +781,7 @@ impl<I: Item> Delivery<I> {
             // next event turn: send it only if that one stays within the cap
             // (this turn already counted) and the loop guard even if this turn
             // causes more work. Otherwise it waits for a later turn's start.
-            return chain + 1 < limits::CHAIN_LIMIT && !capped;
+            return chain.saturating_add(1) < self.policy.chain_limit && !capped;
         }
         if trigger != Trigger::UserTurn {
             if chain_held {
@@ -1146,19 +1200,22 @@ impl<I: Item> Delivery<I> {
     /// holds older than [`batch::HOLD_MAX_MS`].
     pub fn tick<H: Host<I>>(&mut self, host: &mut H, now: i64) -> Vec<Effect> {
         let mut effects = Vec::new();
+        let policy = self.policy;
         let actors: Vec<String> = self.actors.keys().cloned().collect();
         for actor in actors {
             self.expire(host, &actor, now);
             let Some(record) = self.actors.get_mut(&actor) else {
                 continue;
             };
-            if record.bucket.window.is_some_and(|w| now >= w.closes_at()) {
+            if record.bucket.window.is_some_and(|w| {
+                now >= w.closes_at_under(policy.window_quiet_ms, policy.window_max_ms)
+            }) {
                 record.bucket.window = None;
                 effects.extend(self.attempt(host, &actor, Trigger::Window, now));
                 continue;
             }
             let rolled = record.bucket.hold.map(|h| h.reason) == Some(HoldReason::Cap)
-                && !record.limits.capped(now);
+                && record.limits.turns_in_hour(now) < policy.max_turns_per_hour;
             if rolled {
                 if record.mode == Some(Level::Quiet) {
                     // A Quiet actor is never woken: back to "after a turn".
@@ -1177,7 +1234,8 @@ impl<I: Item> Delivery<I> {
         let Some(record) = self.actors.get_mut(actor) else {
             return;
         };
-        let old = |t: i64| now - t > batch::HOLD_MAX_MS;
+        let hold_max_ms = self.policy.hold_max_ms;
+        let old = |t: i64| now - t > hold_max_ms;
         let (expired, kept): (Vec<Pending<I>>, Vec<Pending<I>>) =
             std::mem::take(&mut record.bucket.items)
                 .into_iter()
@@ -1311,7 +1369,7 @@ impl<I: Item> Delivery<I> {
                         count: waiting,
                         reason,
                     }),
-                    chain_held: a.limits.chain_held(),
+                    chain_held: a.limits.chain >= self.policy.chain_limit,
                     wakes_by_day: a.limits.wakes_by_day(now),
                 }
             })
