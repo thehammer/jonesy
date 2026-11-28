@@ -54,6 +54,8 @@ flowchart TB
 | Sink contract, the origin record on a turn | Designed (one host implements a sink privately) |
 | Out-of-process plugin protocol, conformance kit | Designed |
 | Per-actor policy (windows, caps, quiet hours) | Designed; constants today |
+| Observers, source gaps, the GitHub vocabulary | Built |
+| Followed surfaces: digesters, expectations, lanes | Designed |
 | Sender gating, data classes | Designed |
 | A standalone daemon and CLI | Designed |
 
@@ -246,6 +248,130 @@ per-subject record and the message text).
 The windows and caps are constants today. They become per-actor policy, with
 quiet hours and "do not tell an actor what it is looking at".
 
+## Followed surfaces (designed)
+
+A terminal or a browser tab is not a source of events. It is a stream: bytes,
+frames, DOM mutations, at whatever rate the thing behind it produces them. An
+agent that follows one should not be called for every change.
+
+The working model is **driver and navigator**. One party drives the surface;
+the other watches, thinks and proposes. Usually the operator drives and the
+agent navigates. Both directions are wanted.
+
+### The digester
+
+Between a surface and the hub sits a **digester**, one per followed surface.
+It owns a buffer and the decision to flush. What it emits are ordinary events,
+called observations. The hub never sees the raw stream.
+
+```mermaid
+flowchart LR
+  S[Surface<br/>terminal, browser tab] -- raw I/O --> D[Digester<br/>buffer, redact, decide]
+  D -- observations --> H[Hub<br/>a lane per surface]
+  H --> A[Agent session]
+  A -. expectations,<br/>proposals .-> D
+  A -- pull detail --> D
+```
+
+```rust
+pub trait Digester {
+    type Input<'a> where Self: 'a;
+
+    /// Raw I/O from the surface.
+    fn feed(&mut self, input: Self::Input<'_>, now: i64);
+    /// What has settled since the last call.
+    fn poll(&mut self, now: i64) -> Vec<Event>;
+    /// The navigator says what it is waiting for.
+    fn expect(&mut self, expectation: Expectation, now: i64);
+    /// Detail on demand, for the handle an observation carried.
+    fn read(&self, handle: &str) -> Option<Content>;
+}
+```
+
+### What decides a flush
+
+Four layers. A digester may stop at the first; each further one saves calls.
+
+1. **Settled.** The surface went quiet or reached a natural boundary: a
+   prompt returned or a command exited; a navigation committed, the page
+   loaded, the network and the DOM went quiet.
+2. **Significant.** Cheap, deterministic signs that the change matters: a
+   non-zero exit code, a test summary, an error pattern; a new URL, a console
+   error, a failed request, a dialog. Progress bars, spinners, clocks and
+   scrolling are not.
+3. **Expected.** The navigator declares what it is waiting for: "when the
+   build finishes", "when this element appears", "when the URL matches". An
+   expectation is a claim with a condition. It is checked against structure
+   (an exit code, a URL, a selector, a status), never by reading text.
+4. **Affordable.** A budget per follow, and backoff: when the navigator did
+   nothing with the last few observations, the interval widens. While the
+   driver is typing, the digester holds.
+
+### Waking and quiet
+
+Not every observation needs a model call, and the envelope already says which
+do:
+
+- **Waking:** an expectation was met, or the change is significant. It starts
+  a turn.
+- **Quiet:** settled but unremarkable. It is kept as "what changed since you
+  last looked" and rides along with whatever wakes the agent next, including
+  the operator's own next message.
+
+Pull does the rest. An observation carries a short summary and a handle
+("exit 1, 340 lines, last 20 shown"); the agent reads the detail when it wants
+it. Most I/O then costs nothing.
+
+### Two shapes of digest
+
+- **Log:** new text is appended; past a cap the head and tail are kept and the
+  middle dropped. Terminal lines, a browser console.
+- **State:** the newest snapshot replaces the last. A full-screen terminal
+  program, a page.
+
+### What this asks of the delivery engine: lanes
+
+Today the engine keeps one bucket per actor, with one window and one cap, and
+an item keeps its newest facts. Followed surfaces need **lanes**: a bucket per
+actor and kind of event, each with:
+
+- its own window (zero for a followed surface: the digester already settled);
+- its own budget, apart from the cap on other event turns;
+- its item shape: replace (state) or append with a cap (log);
+- its own message, when the host draws different kinds of turn differently.
+
+Lanes are the per-actor policy item on the roadmap, brought forward.
+
+### Driving and navigating
+
+**The operator drives, the agent navigates.** The agent follows with the
+operator's consent, and proposes instead of acting: a command placed ready at
+the prompt, a link or a form value suggested in the page. The operator
+performs it or does not. A proposal is a claim on its outcome: when the
+operator runs the proposed command, its exit is told to the agent as the
+result of its own suggestion, tied to the proposal the way a tool result is
+tied to its call. A follow can also be proposals only, with no observations.
+
+**The agent drives, the operator navigates.** What comes back from the
+agent's own action is a tool result, not an event. Events are for what it did
+not cause, or what arrives later (a download finishing, a redirect a minute
+on). Every observation carries who caused it, so the loop guard counts only
+changes the agent did not make. Without that rule an agent driving a browser
+trips the guard by doing its job.
+
+### Trust
+
+- **A web page is attacker-controlled by design.** Page text is always
+  untrusted content. It never wakes an agent by itself and never satisfies an
+  expectation; structure does.
+- **Redact first, cap second, fail closed.** A digester that cannot redact
+  withholds. Nothing is truncated before it is redacted.
+- **Consent per surface, and per site for a browser.** The operator can always
+  see who follows what and stop it.
+- **A triage model is a later option.** A small model could answer "is this
+  worth waking the agent?" with an enum and nothing else. Deterministic rules
+  come first.
+
 ## What the agent receives
 
 A delivery has two parts that never mix: text the model reads, and an origin
@@ -375,18 +501,24 @@ webhooks while laptops sleep and forwarding them to whichever holds the claim.
 
 ## Roadmap
 
-1. **Durable log and stored claims.** An append-only log with per-actor
+1. **More of what a relay already reports.** CI results and reviews routed to
+   the actor that opened the pull request: the first event that is not about
+   a background job, and the first third-party text.
+2. **Lanes, and the digester interface**, with a terminal as the first
+   followed surface and expectations as its first new capability.
+3. **A browser tab as the second followed surface**, the operator driving
+   first, then the agent.
+4. **Durable log and stored claims.** An append-only log with per-actor
    cursors (SQLite). Two rules from experience: an unreadable cursor means
    "start from now", never a full replay; every delivery path has a maximum
    event age.
-2. **The origin record**, and a fetch tool for the full event.
-3. **Untrusted content end to end.** A chat source, sender gating, wake on
+5. **The origin record**, and a fetch tool for the full event.
+6. **Untrusted content end to end.** A chat source, sender gating, wake on
    facts, and a red-team fixture set that must never produce a wake or an
    unfenced render.
-4. **Rules and spawn**, with error tracking and monitors as the first
+7. **Rules and spawn**, with error tracking and monitors as the first
    unclaimed sources.
-5. **Per-actor policy.**
-6. **The plugin protocol and conformance kit**, and the MCP Events source and
+8. **The plugin protocol and conformance kit**, and the MCP Events source and
    sink.
-7. **The daemon, CLI, and public ingress** (a relay or a tunnel).
-8. **Several machines.**
+9. **The daemon, CLI, and public ingress** (a relay or a tunnel).
+10. **Several machines.**
