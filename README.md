@@ -12,6 +12,15 @@ software, so the person spends their attention on decisions.
 now; an event tells it what happened later, as the continuation of the call
 that caused it.
 
+## Documents
+
+- [docs/vision.md](docs/vision.md): why. The operator as the integration bus,
+  the sources worth having, and a day on the event plane.
+- [docs/design.md](docs/design.md): how, with what is built and what is only
+  designed.
+- [docs/prior-art.md](docs/prior-art.md): what else exists and where Jonesy
+  sits.
+
 ## Status
 
 Early. What exists today:
