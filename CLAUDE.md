@@ -24,11 +24,12 @@ crates/jonesy-github/   Source: pull request outcomes as events. Stateless.
   `now()` call. Every method takes `now`. Hosts hold one lock around the
   engine and run the returned `Effect`s after releasing it.
 - **Generic vocabulary only.** Actor, session, subject, event, claim, source,
-  sink. No host's words (no product names, no "job", no "focus") in code,
-  comments or docs. A host maps its own names on at its edge.
+  sink. No host's own words for these (its product names, what it calls an
+  actor or a subject) in code, comments or docs. A host maps its names on at
+  its edge. Everyday examples (a job, a pull request) are fine.
 - **Stored shapes are a contract.** `ActorRecord`, `Bucket`, `Limits` and the
-  serde names of `Level`, `HoldReason`, `Status`, `Reason` and `EventItem` are read back
-  from disk by hosts. Changes are additive, with `#[serde(default)]`;
+  serde names of `Level`, `HoldReason`, `Status`, `Reason` and `EventItem` are
+  read back from disk by hosts. Changes are additive, with `#[serde(default)]`;
   `what_is_kept_has_a_stable_shape` pins the shape.
 - **Behaviour changes come with a test** in `tests/delivery.rs` or
   `tests/hub.rs`, named as a sentence stating the rule.
