@@ -55,7 +55,8 @@ flowchart TB
 | Out-of-process plugin protocol, conformance kit | Designed |
 | Per-actor policy (windows, caps, quiet hours) | Designed; constants today |
 | Observers, source gaps, the GitHub vocabulary | Built |
-| Followed surfaces: digesters, expectations, lanes | Designed |
+| Lanes, and a `Policy` per lane (window, hourly budget, loop guard) | Built (`jonesy-core::hub`, `delivery::Policy`) |
+| Followed surfaces: digesters, expectations, append-shaped items | Designed |
 | Sender gating, data classes | Designed |
 | A standalone daemon and CLI | Designed |
 
@@ -245,8 +246,9 @@ passed in. Every method takes `now` and returns effects (`Deliver`,
 two traits: `Item` (what one message says about one subject) and `Host` (the
 per-subject record and the message text).
 
-The windows and caps are constants today. They become per-actor policy, with
-quiet hours and "do not tell an actor what it is looking at".
+The windows and caps are a `Policy` per lane, with the numbers above as the
+default. Per-actor policy, quiet hours and "do not tell an actor what it is
+looking at" come later.
 
 ## Followed surfaces (designed)
 
@@ -331,16 +333,24 @@ it. Most I/O then costs nothing.
 
 ### What this asks of the delivery engine: lanes
 
-Today the engine keeps one bucket per actor, with one window and one cap, and
-an item keeps its newest facts. Followed surfaces need **lanes**: a bucket per
-actor and kind of event, each with:
+A **lane** is a delivery engine of its own for the subjects under one prefix
+(`Hub::add_lane`). Everything else goes to the main lane. Each lane has:
 
-- its own window (zero for a followed surface: the digester already settled);
-- its own budget, apart from the cap on other event turns;
-- its item shape: replace (state) or append with a cap (log);
-- its own message, when the host draws different kinds of turn differently.
+- its own `Policy`: the batch window (zero for a followed surface, whose
+  digester already settled), the hourly budget, the loop guard's limit (or
+  none), the expiry;
+- its own switches, cap and loop-guard state, so turning off news about jobs
+  does not silence a followed terminal;
+- its own message, for a host that draws different kinds of turn differently;
+- what it keeps, stored apart.
 
-Lanes are the per-actor policy item on the roadmap, brought forward.
+Lanes share what is true of the actor whatever the lane. A turn that one
+lane's message began is somebody else's turn to the others (it releases what
+they held for the next turn). An actor that is closed is closed everywhere.
+
+Built. Still to come for followed surfaces: an item shape that appends (a log)
+instead of replacing, and delivery at once instead of at the next look at the
+timers.
 
 ### Driving and navigating
 

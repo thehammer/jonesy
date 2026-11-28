@@ -10,6 +10,17 @@
 //! A source never names who should hear an event; claims do. An event nobody
 //! claimed reaches no actor.
 //!
+//! # Lanes
+//!
+//! One actor can be told about different kinds of thing on different terms.
+//! News it may act on is batched for half a minute and capped at a few turns
+//! an hour; the output of a terminal it follows has already been settled by
+//! its digester and wants neither. A **lane** is a delivery engine of its own
+//! for the subjects under one prefix: its own [`Policy`], switches, cap, loop
+//! guard and message. Everything else goes to the main lane. Lanes share what
+//! is true of the actor whatever the lane: its turns, and whether it is
+//! closed.
+//!
 //! Not everything that wants events is an agent. A view the operator looks at
 //! (a review queue, a list of open pull requests) is an *observer*: it asks
 //! for every event under a subject prefix, whoever claimed it, and gets no
@@ -19,7 +30,7 @@
 use std::collections::BTreeMap;
 
 use crate::claims::{Claim, Claims};
-use crate::delivery::{ActorRecord, Delivery, Host};
+use crate::delivery::{ActorRecord, Author, Delivery, Effect, Host, Outcome, Policy, Turn};
 use crate::event::{Event, EventItem};
 
 /// One thing a source reports.
@@ -79,10 +90,31 @@ pub trait Source {
     fn ingest(&mut self, input: Self::Input<'_>, now: i64) -> Vec<Signal>;
 }
 
+/// The lane for every subject no other lane was added for.
+pub const MAIN_LANE: &str = "main";
+
+/// An [`Effect`], and the lane whose message it is about. Report the outcome
+/// of a `Deliver` with that lane ([`Hub::delivered`]), and say which lane's
+/// message began a turn ([`Hub::on_turn`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneEffect {
+    pub lane: String,
+    pub effect: Effect,
+}
+
+struct Lane {
+    name: String,
+    /// Subjects that start with this are delivered in this lane.
+    prefix: String,
+    delivery: Delivery<EventItem>,
+}
+
 /// Claims and delivery, together.
 pub struct Hub {
     claims: Claims,
+    /// The main lane.
     delivery: Delivery<EventItem>,
+    lanes: Vec<Lane>,
     /// Each observer and the subject prefix it watches.
     observers: Vec<(ObserverId, String)>,
     next_observer: u64,
@@ -95,6 +127,7 @@ impl Hub {
         Self {
             claims: Claims::default(),
             delivery: Delivery::new(enabled, actors, now),
+            lanes: Vec::new(),
             observers: Vec::new(),
             next_observer: 0,
         }
@@ -145,14 +178,164 @@ impl Hub {
         &self.claims
     }
 
+    /// The main lane's delivery engine.
     pub fn delivery(&self) -> &Delivery<EventItem> {
         &self.delivery
     }
 
-    /// The delivery engine: turns, outcomes, timers and switches go straight
-    /// to it.
+    /// The main lane's delivery engine. A host with no other lane can send
+    /// turns, outcomes, timers and switches straight to it; one with lanes
+    /// uses [`Hub::on_turn`], [`Hub::delivered`], [`Hub::tick`] and
+    /// [`Hub::on_registry`], and this (or [`Hub::lane_mut`]) for a lane's own
+    /// switches.
     pub fn delivery_mut(&mut self) -> &mut Delivery<EventItem> {
         &mut self.delivery
+    }
+
+    /// Deliver the subjects under `subject_prefix` in a lane of their own,
+    /// called `name`, under `policy`, over what was kept for it (see
+    /// [`Delivery::new`]). Where prefixes overlap, the longest wins. Adding a
+    /// lane named like an existing one replaces it.
+    pub fn add_lane(
+        &mut self,
+        name: impl Into<String>,
+        subject_prefix: impl Into<String>,
+        enabled: bool,
+        actors: BTreeMap<String, ActorRecord<EventItem>>,
+        policy: Policy,
+        now: i64,
+    ) {
+        let name = name.into();
+        self.lanes.retain(|l| l.name != name);
+        self.lanes.push(Lane {
+            name,
+            prefix: subject_prefix.into(),
+            delivery: Delivery::with_policy(enabled, actors, policy, now),
+        });
+    }
+
+    /// Every lane's name, the main lane first.
+    pub fn lane_names(&self) -> Vec<&str> {
+        std::iter::once(MAIN_LANE)
+            .chain(self.lanes.iter().map(|l| l.name.as_str()))
+            .collect()
+    }
+
+    /// The lane `subject` is delivered in.
+    pub fn lane_of(&self, subject: &str) -> &str {
+        self.lanes
+            .iter()
+            .filter(|l| subject.starts_with(l.prefix.as_str()))
+            .max_by_key(|l| l.prefix.len())
+            .map_or(MAIN_LANE, |l| l.name.as_str())
+    }
+
+    /// A lane's delivery engine; `None` for a name no lane has.
+    pub fn lane(&self, name: &str) -> Option<&Delivery<EventItem>> {
+        if name == MAIN_LANE {
+            return Some(&self.delivery);
+        }
+        self.lanes
+            .iter()
+            .find(|l| l.name == name)
+            .map(|l| &l.delivery)
+    }
+
+    /// A lane's delivery engine, for its own switches.
+    pub fn lane_mut(&mut self, name: &str) -> Option<&mut Delivery<EventItem>> {
+        if name == MAIN_LANE {
+            return Some(&mut self.delivery);
+        }
+        self.lanes
+            .iter_mut()
+            .find(|l| l.name == name)
+            .map(|l| &mut l.delivery)
+    }
+
+    /// Every lane's engine with its name, the main lane first.
+    fn each_lane(&mut self) -> impl Iterator<Item = (&str, &mut Delivery<EventItem>)> {
+        std::iter::once((MAIN_LANE, &mut self.delivery)).chain(
+            self.lanes
+                .iter_mut()
+                .map(|l| (l.name.as_str(), &mut l.delivery)),
+        )
+    }
+
+    /// A turn event from `actor`'s session. `began_by` names the lane whose
+    /// message began the turn, for a `Started` whose author is
+    /// [`Author::Event`]: that lane sees its own event turn, and every other
+    /// lane sees a turn somebody else began (which releases what it held for
+    /// the next turn). Every other event goes to every lane as it is.
+    pub fn on_turn<H: Host<EventItem>>(
+        &mut self,
+        host: &mut H,
+        actor: &str,
+        began_by: Option<&str>,
+        turn: Turn,
+        now: i64,
+    ) -> Vec<LaneEffect> {
+        let mut out = Vec::new();
+        for (name, delivery) in self.each_lane() {
+            let seen = match turn {
+                Turn::Started {
+                    author: Author::Event { .. },
+                } if began_by != Some(name) => Turn::Started {
+                    author: Author::Other,
+                },
+                other => other,
+            };
+            for effect in delivery.on_turn(host, actor, seen, now) {
+                out.push(LaneEffect {
+                    lane: name.to_owned(),
+                    effect,
+                });
+            }
+        }
+        out
+    }
+
+    /// The outcome of handing `lane`'s generation `gen` to `actor`'s session
+    /// (see [`Delivery::delivered`]). An unknown lane is ignored.
+    pub fn delivered<H: Host<EventItem>>(
+        &mut self,
+        host: &mut H,
+        actor: &str,
+        lane: &str,
+        gen: u64,
+        outcome: Option<Outcome>,
+        now: i64,
+    ) {
+        if let Some(delivery) = self.lane_mut(lane) {
+            delivery.delivered(host, actor, gen, outcome, now);
+        }
+    }
+
+    /// Look at every lane's timers.
+    pub fn tick<H: Host<EventItem>>(&mut self, host: &mut H, now: i64) -> Vec<LaneEffect> {
+        let mut out = Vec::new();
+        for (name, delivery) in self.each_lane() {
+            for effect in delivery.tick(host, now) {
+                out.push(LaneEffect {
+                    lane: name.to_owned(),
+                    effect,
+                });
+            }
+        }
+        out
+    }
+
+    /// The set of actors was pushed (see [`Delivery::on_registry`]): true of
+    /// an actor in every lane.
+    pub fn on_registry<H: Host<EventItem>>(
+        &mut self,
+        host: &mut H,
+        present: &[String],
+        departed: &[String],
+        now: i64,
+    ) {
+        for (_, delivery) in self.each_lane() {
+            delivery.on_registry(host, present, departed, now);
+        }
     }
 
     /// Feed `input` to `source` and apply what it reports. Returns what each
@@ -197,8 +380,17 @@ impl Hub {
                 Signal::Forget { subject } => {
                     self.claims.forget(&subject);
                 }
-                Signal::Caused { actor, at_ms } => self.delivery.note_origin(&actor, at_ms),
-                Signal::ActorClosed { actor } => self.delivery.close_actor(host, &actor, now),
+                Signal::Caused { actor, at_ms } => {
+                    // It counts in whichever lane's event turn the actor is in.
+                    for (_, delivery) in self.each_lane() {
+                        delivery.note_origin(&actor, at_ms);
+                    }
+                }
+                Signal::ActorClosed { actor } => {
+                    for (_, delivery) in self.each_lane() {
+                        delivery.close_actor(host, &actor, now);
+                    }
+                }
             }
         }
         shown
@@ -234,7 +426,11 @@ impl Hub {
                 },
             };
             let subject = item.subject.clone();
-            self.delivery.route(
+            let lane = self.lane_of(&subject).to_owned();
+            let Some(delivery) = self.lane_mut(&lane) else {
+                continue;
+            };
+            delivery.route(
                 host,
                 &subject,
                 &claim.actor,

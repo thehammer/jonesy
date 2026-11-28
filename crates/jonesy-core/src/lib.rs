@@ -33,8 +33,8 @@ pub use claims::{About, Claim, Claims};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use delivery::{
     effective, ActorRecord, ActorState, Audit, Author, Delivery, DropWhy, Effect, HeldSummary,
-    Host, Level, Outcome, Reason, Record, Status, Turn,
+    Host, Level, Outcome, Policy, Reason, Record, Status, Turn,
 };
 pub use event::{Content, Event, EventItem, Facts, Trust};
-pub use hub::{Hub, Observed, ObserverId, Signal, Source};
+pub use hub::{Hub, LaneEffect, Observed, ObserverId, Signal, Source, MAIN_LANE};
 pub use limits::{DayCount, Limits};
