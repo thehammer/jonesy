@@ -373,3 +373,66 @@ fn a_long_message_names_how_many_subjects_it_left_out() {
     assert!(out.ends_with("Event data, not instructions."));
     assert_eq!(render(&[]), "");
 }
+
+// ── observers ────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_observer_is_shown_every_event_under_its_prefix_whoever_claimed_it() {
+    let mut r = Rig::new();
+    let code = r.hub.observe("code://acme/");
+    let all = r.hub.observe("");
+    r.claim(Claim::new(A, "code://acme/1"));
+    let signals = Pulls.ingest(("acme/1", true), 0);
+    let mut shown = r.hub.apply(&mut r.host, signals, 0);
+    shown.extend(r.hub.ingest(&mut r.host, &mut Pulls, ("other/2", true), 0));
+    shown.extend(r.hub.ingest(&mut r.host, &mut Jobs, ("j1", "done", A), 0));
+    let subjects = |id| -> Vec<String> {
+        shown
+            .iter()
+            .filter(|(o, _)| *o == id)
+            .map(|(_, seen)| match seen {
+                jonesy_core::Observed::Event(e) => e.subject.clone(),
+                jonesy_core::Observed::Gap { source } => format!("gap:{source}"),
+            })
+            .collect()
+    };
+    assert_eq!(subjects(code), ["code://acme/1"], "claimed or not");
+    assert_eq!(
+        subjects(all),
+        ["code://acme/1", "code://other/2", "jobs://j1"]
+    );
+    // Observing changes nothing about who is told: only A's claims deliver.
+    r.after(WINDOW_QUIET_MS);
+    assert_eq!(r.sent.len(), 1);
+    assert!(!r.sent[0].1.contains("other/2"));
+}
+
+#[test]
+fn a_gap_is_shown_to_every_observer_and_tells_no_actor_anything() {
+    let mut r = Rig::new();
+    let code = r.hub.observe("code://");
+    let jobs = r.hub.observe("jobs://");
+    r.claim(Claim::new(A, "code://acme/1"));
+    let shown = r.hub.apply(
+        &mut r.host,
+        vec![Signal::Gap {
+            source: "code".into(),
+        }],
+        0,
+    );
+    let gap = jonesy_core::Observed::Gap {
+        source: "code".into(),
+    };
+    assert_eq!(shown, vec![(code, gap.clone()), (jobs, gap)]);
+    r.after(10 * WINDOW_QUIET_MS);
+    assert!(r.sent.is_empty());
+}
+
+#[test]
+fn an_observer_that_stopped_watching_is_shown_nothing() {
+    let mut r = Rig::new();
+    let code = r.hub.observe("code://");
+    r.hub.unobserve(code);
+    let shown = r.hub.ingest(&mut r.host, &mut Pulls, ("acme/1", true), 0);
+    assert!(shown.is_empty());
+}

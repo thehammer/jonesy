@@ -8,7 +8,13 @@
 //! loop guard, and arrive in one message.
 //!
 //! A source never names who should hear an event; claims do. An event nobody
-//! claimed goes nowhere.
+//! claimed reaches no actor.
+//!
+//! Not everything that wants events is an agent. A view the operator looks at
+//! (a review queue, a list of open pull requests) is an *observer*: it asks
+//! for every event under a subject prefix, whoever claimed it, and gets no
+//! batching, holds or caps. Agents and the operator's views are then fed from
+//! the same plane.
 
 use std::collections::BTreeMap;
 
@@ -37,6 +43,23 @@ pub enum Signal {
     Caused { actor: String, at_ms: Option<i64> },
     /// The source learned that `actor` is closed.
     ActorClosed { actor: String },
+    /// The source may have missed events (its connection dropped and came
+    /// back, its cursor was lost). It cannot say which. Observers reconcile
+    /// against the system of record; actors are told nothing.
+    Gap { source: String },
+}
+
+/// Names an observer: see [`Hub::observe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObserverId(pub u64);
+
+/// What an observer is shown.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Observed {
+    /// An event under the prefix it asked for.
+    Event(Event),
+    /// A source may have missed events: reconcile.
+    Gap { source: String },
 }
 
 /// Something that watches the world and reports it. `Input` is whatever the
@@ -60,6 +83,9 @@ pub trait Source {
 pub struct Hub {
     claims: Claims,
     delivery: Delivery<EventItem>,
+    /// Each observer and the subject prefix it watches.
+    observers: Vec<(ObserverId, String)>,
+    next_observer: u64,
 }
 
 impl Hub {
@@ -69,7 +95,50 @@ impl Hub {
         Self {
             claims: Claims::default(),
             delivery: Delivery::new(enabled, actors, now),
+            observers: Vec::new(),
+            next_observer: 0,
         }
+    }
+
+    /// Watch every event whose subject starts with `prefix` (`github://`, or
+    /// an empty string for all of them). The hub holds no channel: each call
+    /// that takes signals returns what each observer is to be shown, for the
+    /// host to hand over once it has released its lock.
+    pub fn observe(&mut self, prefix: impl Into<String>) -> ObserverId {
+        let id = ObserverId(self.next_observer);
+        self.next_observer += 1;
+        self.observers.push((id, prefix.into()));
+        id
+    }
+
+    /// Stop watching.
+    pub fn unobserve(&mut self, id: ObserverId) {
+        self.observers.retain(|(o, _)| *o != id);
+    }
+
+    /// What `event` is shown to: every observer whose prefix covers its
+    /// subject. Routing to claims is separate ([`Hub::publish`]).
+    pub fn observed(&self, event: &Event) -> Vec<(ObserverId, Observed)> {
+        self.observers
+            .iter()
+            .filter(|(_, prefix)| event.subject.starts_with(prefix.as_str()))
+            .map(|(id, _)| (*id, Observed::Event(event.clone())))
+            .collect()
+    }
+
+    /// A gap in `source`, shown to every observer.
+    pub fn observed_gap(&self, source: &str) -> Vec<(ObserverId, Observed)> {
+        self.observers
+            .iter()
+            .map(|(id, _)| {
+                (
+                    *id,
+                    Observed::Gap {
+                        source: source.to_owned(),
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn claims(&self) -> &Claims {
@@ -86,25 +155,35 @@ impl Hub {
         &mut self.delivery
     }
 
-    /// Feed `input` to `source` and apply what it reports.
+    /// Feed `input` to `source` and apply what it reports. Returns what each
+    /// observer is to be shown.
     pub fn ingest<S: Source, H: Host<EventItem>>(
         &mut self,
         host: &mut H,
         source: &mut S,
         input: S::Input<'_>,
         now: i64,
-    ) {
+    ) -> Vec<(ObserverId, Observed)> {
         let signals = source.ingest(input, now);
-        self.apply(host, signals, now);
+        self.apply(host, signals, now)
     }
 
-    /// Apply `signals`, in order.
-    pub fn apply<H: Host<EventItem>>(&mut self, host: &mut H, signals: Vec<Signal>, now: i64) {
+    /// Apply `signals`, in order. Returns what each observer is to be shown,
+    /// in the same order.
+    pub fn apply<H: Host<EventItem>>(
+        &mut self,
+        host: &mut H,
+        signals: Vec<Signal>,
+        now: i64,
+    ) -> Vec<(ObserverId, Observed)> {
+        let mut shown = Vec::new();
         for signal in signals {
             match signal {
                 Signal::Event(event) => {
+                    shown.extend(self.observed(&event));
                     self.publish(host, &event, now);
                 }
+                Signal::Gap { source } => shown.extend(self.observed_gap(&source)),
                 Signal::Claim(claim) => {
                     self.claims.assert(claim);
                 }
@@ -122,6 +201,7 @@ impl Hub {
                 Signal::ActorClosed { actor } => self.delivery.close_actor(host, &actor, now),
             }
         }
+        shown
     }
 
     /// Route `event` to every claim that covers its subject. Returns how many
