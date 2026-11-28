@@ -155,6 +155,36 @@ fn append_states<S: Clone + PartialEq>(onto: &mut Vec<S>, states: &[S]) {
 }
 
 impl<I> Bucket<I> {
+    /// The same bucket with every item turned into another type (a host
+    /// reading a shape it used to keep).
+    pub fn map_items<J>(self, f: impl Fn(I) -> J) -> Bucket<J> {
+        Bucket {
+            items: self
+                .items
+                .into_iter()
+                .map(|p| Pending {
+                    item: f(p.item),
+                    due: p.due,
+                    updated_ms: p.updated_ms,
+                })
+                .collect(),
+            window: self.window,
+            hold: self.hold,
+            inflight: self
+                .inflight
+                .into_iter()
+                .map(|x| InFlight {
+                    gen: x.gen,
+                    item: f(x.item),
+                    due: x.due,
+                    at_ms: x.at_ms,
+                    told: x.told,
+                })
+                .collect(),
+            gen: self.gen,
+        }
+    }
+
     /// Open the window at `now`, or move its end.
     pub fn touch_window(&mut self, now: i64) {
         match &mut self.window {

@@ -238,6 +238,16 @@ impl<I> Default for ActorRecord<I> {
 }
 
 impl<I> ActorRecord<I> {
+    /// The same record with every item turned into another type.
+    pub fn map_items<J>(self, f: impl Fn(I) -> J) -> ActorRecord<J> {
+        ActorRecord {
+            mode: self.mode,
+            last_seen_ms: self.last_seen_ms,
+            bucket: self.bucket.map_items(f),
+            limits: self.limits,
+        }
+    }
+
     /// Nothing worth keeping beyond its last-seen time.
     pub fn is_trivial(&self) -> bool {
         self.mode.is_none() && self.bucket.is_empty() && self.limits.is_empty()

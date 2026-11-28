@@ -11,20 +11,30 @@
 //! Everything here is pure: no I/O, no threads, and no clock but the one the
 //! caller passes in.
 //!
+//! * [`event`]: the envelope ([`event::Event`]), what waits for an actor
+//!   ([`event::EventItem`]) and the message that tells an agent about it.
+//! * [`claims`]: which actor hears about which subject.
+//! * [`hub`]: sources in, deliveries out ([`hub::Source`], [`hub::Hub`]).
 //! * [`delivery`]: the engine ([`delivery::Delivery`]).
 //! * [`batch`]: what waits for an actor, batch windows and holds.
 //! * [`limits`]: the hourly cap and the loop guard.
 //! * [`clock`]: the clock port.
 
 pub mod batch;
+pub mod claims;
 pub mod clock;
 pub mod delivery;
+pub mod event;
+pub mod hub;
 pub mod limits;
 
 pub use batch::{Bucket, HoldReason, Item};
+pub use claims::{About, Claim, Claims};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use delivery::{
     effective, ActorRecord, ActorState, Audit, Author, Delivery, DropWhy, Effect, HeldSummary,
     Host, Level, Outcome, Reason, Record, Status, Turn,
 };
+pub use event::{Content, Event, EventItem, Facts, Trust};
+pub use hub::{Hub, Signal, Source};
 pub use limits::{DayCount, Limits};
