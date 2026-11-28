@@ -1,0 +1,157 @@
+//! Jonesy's GitHub source: pull request outcomes as events.
+//!
+//! The source is fed outcomes (from a webhook relay, a poll, or both) and
+//! turns each into an event on the pull request's subject. It keeps no state:
+//! outcomes are staged (`closed` is 1, `merged` is 2), so the hub tells each
+//! claim an outcome once however often it is reported, and never says
+//! `closed` after `merged`.
+
+use jonesy_core::{Event, Facts, Signal, Source};
+
+/// [`Event::source`] of everything this crate emits.
+pub const SOURCE: &str = "github";
+/// A pull request was merged. Waking.
+pub const PULL_MERGED: &str = "pull_request.merged";
+/// A pull request was closed without merging. Quiet.
+pub const PULL_CLOSED: &str = "pull_request.closed";
+/// [`Event::stage`] of [`PULL_CLOSED`].
+pub const STAGE_CLOSED: u8 = 1;
+/// [`Event::stage`] of [`PULL_MERGED`].
+pub const STAGE_MERGED: u8 = 2;
+
+fn safe_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The subject of pull request `number` in `owner/repo`:
+/// `github://owner/repo/pull/12`.
+pub fn pull_subject(owner: &str, repo: &str, number: u64) -> String {
+    format!("github://{owner}/{repo}/pull/{number}")
+}
+
+/// The subject of the pull request at `url`
+/// (`https://github.com/owner/repo/pull/12`, with nothing after the number
+/// but an optional `/`, query or fragment). `None` for anything else.
+pub fn pull_subject_from_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let rest = rest.split(['?', '#']).next()?;
+    let mut parts = rest.trim_end_matches('/').split('/');
+    let (owner, repo, pull, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || pull != "pull" || !safe_segment(owner) || !safe_segment(repo) {
+        return None;
+    }
+    let number: u64 = number.parse().ok().filter(|n| *n > 0)?;
+    Some(pull_subject(owner, repo, number))
+}
+
+/// A pull request reached an end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PullOutcome<'a> {
+    /// The pull request's subject (see [`pull_subject`]).
+    pub subject: &'a str,
+    /// Merged (`true`) or closed without merging (`false`).
+    pub merged: bool,
+}
+
+/// The pull request source.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Pulls;
+
+impl Source for Pulls {
+    type Input<'a> = PullOutcome<'a>;
+
+    fn id(&self) -> &str {
+        SOURCE
+    }
+
+    fn ingest(&mut self, outcome: PullOutcome<'_>, now: i64) -> Vec<Signal> {
+        let (kind, state, stage) = if outcome.merged {
+            (PULL_MERGED, "merged", STAGE_MERGED)
+        } else {
+            (PULL_CLOSED, "closed", STAGE_CLOSED)
+        };
+        let mut facts = Facts::new();
+        facts.insert("state".to_owned(), state.into());
+        vec![Signal::Event(Event {
+            source: SOURCE.to_owned(),
+            kind: kind.to_owned(),
+            subject: outcome.subject.to_owned(),
+            time_ms: now,
+            facts,
+            content: None,
+            waking: outcome.merged,
+            stage: Some(stage),
+        })]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pull_request_url_gives_its_subject() {
+        assert_eq!(
+            pull_subject_from_url("https://github.com/acme/repo/pull/9").as_deref(),
+            Some("github://acme/repo/pull/9")
+        );
+        assert_eq!(
+            pull_subject_from_url("https://github.com/acme/repo.rs/pull/9/?x=1#top").as_deref(),
+            Some("github://acme/repo.rs/pull/9")
+        );
+    }
+
+    #[test]
+    fn anything_else_is_not_a_pull_request() {
+        for url in [
+            "http://github.com/acme/repo/pull/9",
+            "https://example.com/acme/repo/pull/9",
+            "https://github.com/acme/repo/issues/9",
+            "https://github.com/acme/repo/pull/0",
+            "https://github.com/acme/repo/pull/nine",
+            "https://github.com/acme/repo/pull/9/files",
+            "https://github.com/acme/../pull/9",
+            "https://github.com/ac me/repo/pull/9",
+            "https://github.com/acme/repo/pull",
+        ] {
+            assert_eq!(pull_subject_from_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_merge_is_a_waking_event_at_the_last_stage_and_a_close_a_quiet_one_before_it() {
+        let subject = pull_subject("acme", "repo", 9);
+        let merged = Pulls.ingest(
+            PullOutcome {
+                subject: &subject,
+                merged: true,
+            },
+            7,
+        );
+        let [Signal::Event(e)] = merged.as_slice() else {
+            panic!("one event");
+        };
+        assert_eq!((e.source.as_str(), e.kind.as_str()), (SOURCE, PULL_MERGED));
+        assert_eq!((e.subject.as_str(), e.time_ms), (subject.as_str(), 7));
+        assert!(e.waking);
+        assert_eq!(e.stage, Some(STAGE_MERGED));
+
+        let closed = Pulls.ingest(
+            PullOutcome {
+                subject: &subject,
+                merged: false,
+            },
+            8,
+        );
+        let [Signal::Event(e)] = closed.as_slice() else {
+            panic!("one event");
+        };
+        assert_eq!(e.kind, PULL_CLOSED);
+        assert!(!e.waking);
+        assert!(e.stage < Some(STAGE_MERGED));
+    }
+}

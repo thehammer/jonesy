@@ -1,0 +1,13 @@
+[package]
+name = "jonesy-core"
+description = "Jonesy's delivery engine: batching, caps, loop guards and session-aware delivery of events to agents. Pure: no I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true

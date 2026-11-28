@@ -1,0 +1,377 @@
+//! Per-actor batching: what waits to be told, the batch window, and why a due
+//! delivery is held.
+//!
+//! * The first waking change opens a window. Every change for the actor while
+//!   it is open joins it (quiet ones too) and moves its end: it closes
+//!   [`WINDOW_QUIET_MS`] after the last change or [`WINDOW_MAX_MS`] after the
+//!   first, whichever is first.
+//! * Changes are kept latest per subject: a subject's item gathers its states
+//!   oldest first, consecutive repeats collapsed.
+//! * A quiet change with no window open is kept (the newest
+//!   [`MAX_RIDE_ALONG`] subjects) and rides along in the next delivery.
+//! * Items handed to the session but not yet written are "in flight", tagged
+//!   with the generation of the message that carries them.
+
+use serde::{Deserialize, Serialize};
+
+/// A window closes this long after its last change.
+pub const WINDOW_QUIET_MS: i64 = 30_000;
+/// A window never stays open longer than this after its first change.
+pub const WINDOW_MAX_MS: i64 = 120_000;
+/// Quiet changes kept without a delivery due: the newest this many subjects.
+pub const MAX_RIDE_ALONG: usize = 20;
+/// Held items older than this are dropped (`expired`).
+pub const HOLD_MAX_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// What one delivery says about one subject (a job, a pull request, a
+/// thread): the host's own type. The engine only needs to know which subject
+/// it is about and the states it has gathered; everything else (a title, a
+/// link, a cost) is the host's, and is replaced whole by a newer snapshot.
+pub trait Item: Clone {
+    /// One state or change of the subject, as the host names it.
+    type State: Clone + PartialEq;
+
+    /// The subject this item is about. Stable for the item's life.
+    fn subject(&self) -> &str;
+    /// The states this delivery reports, oldest first.
+    fn states(&self) -> &[Self::State];
+    fn states_mut(&mut self) -> &mut Vec<Self::State>;
+    /// Take everything but the states from `newer`, a later snapshot of the
+    /// same subject.
+    fn refresh(&mut self, newer: Self);
+}
+
+/// Why a delivery that is due waits. The order is precedence: a stronger hold
+/// is never replaced by a weaker one when a change is added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldReason {
+    /// The actor (or the subject) is Quiet: delivered after the next turn starts.
+    Quiet,
+    /// No session to deliver to: delivered after its next turn starts.
+    SessionNotRunning,
+    /// The actor is in an event turn: delivered when it ends.
+    Busy,
+    /// The hourly cap: delivered when the hour rolls or the user speaks.
+    Cap,
+    /// The loop guard: delivered when the user speaks.
+    LoopGuard,
+}
+
+/// A batch window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Window {
+    pub first_ms: i64,
+    pub last_ms: i64,
+}
+
+impl Window {
+    /// When the window closes.
+    pub fn closes_at(&self) -> i64 {
+        (self.last_ms + WINDOW_QUIET_MS).min(self.first_ms + WINDOW_MAX_MS)
+    }
+}
+
+/// One subject waiting to be told.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pending<I> {
+    pub item: I,
+    /// It holds a change that must be delivered (a waking change), as opposed
+    /// to quiet changes that only ride along.
+    pub due: bool,
+    /// When its latest change arrived.
+    pub updated_ms: i64,
+}
+
+/// Items in a message handed to the session and not yet written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InFlight<I> {
+    pub gen: u64,
+    pub item: I,
+    pub due: bool,
+    pub at_ms: i64,
+    /// Already counted as told (the message woke an idle session at once).
+    #[serde(default)]
+    pub told: bool,
+}
+
+impl<I> From<InFlight<I>> for Pending<I> {
+    /// An item taken back from the session's queue waits again, as it did.
+    fn from(f: InFlight<I>) -> Self {
+        Self {
+            item: f.item,
+            due: f.due,
+            updated_ms: f.at_ms,
+        }
+    }
+}
+
+/// A due delivery's hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hold {
+    pub reason: HoldReason,
+    pub since_ms: i64,
+}
+
+/// Everything waiting for one actor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "I: Serialize",
+    deserialize = "I: serde::de::DeserializeOwned"
+))]
+pub struct Bucket<I> {
+    #[serde(default = "Vec::new")]
+    pub items: Vec<Pending<I>>,
+    #[serde(default)]
+    pub window: Option<Window>,
+    #[serde(default)]
+    pub hold: Option<Hold>,
+    #[serde(default = "Vec::new")]
+    pub inflight: Vec<InFlight<I>>,
+    /// The generation of the newest message handed to the session.
+    #[serde(default)]
+    pub gen: u64,
+}
+
+impl<I> Default for Bucket<I> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            window: None,
+            hold: None,
+            inflight: Vec::new(),
+            gen: 0,
+        }
+    }
+}
+
+/// Append `states` to `onto`, skipping a state equal to the one before it.
+fn append_states<S: Clone + PartialEq>(onto: &mut Vec<S>, states: &[S]) {
+    for s in states {
+        if onto.last() != Some(s) {
+            onto.push(s.clone());
+        }
+    }
+}
+
+impl<I> Bucket<I> {
+    /// The same bucket with every item turned into another type (a host
+    /// reading a shape it used to keep).
+    pub fn map_items<J>(self, f: impl Fn(I) -> J) -> Bucket<J> {
+        Bucket {
+            items: self
+                .items
+                .into_iter()
+                .map(|p| Pending {
+                    item: f(p.item),
+                    due: p.due,
+                    updated_ms: p.updated_ms,
+                })
+                .collect(),
+            window: self.window,
+            hold: self.hold,
+            inflight: self
+                .inflight
+                .into_iter()
+                .map(|x| InFlight {
+                    gen: x.gen,
+                    item: f(x.item),
+                    due: x.due,
+                    at_ms: x.at_ms,
+                    told: x.told,
+                })
+                .collect(),
+            gen: self.gen,
+        }
+    }
+
+    /// Open the window at `now`, or move its end.
+    pub fn touch_window(&mut self, now: i64) {
+        match &mut self.window {
+            Some(w) => w.last_ms = now,
+            None => {
+                self.window = Some(Window {
+                    first_ms: now,
+                    last_ms: now,
+                })
+            }
+        }
+    }
+
+    /// Hold with `reason` unless a stronger hold is already set.
+    pub fn hold_at_least(&mut self, reason: HoldReason, now: i64) {
+        if self.hold.is_none_or(|h| h.reason < reason) {
+            self.hold = Some(Hold {
+                reason,
+                since_ms: now,
+            });
+        }
+    }
+
+    /// Hold with exactly `reason` (the outcome of a delivery attempt).
+    pub fn hold_with(&mut self, reason: HoldReason, now: i64) {
+        if self.hold.map(|h| h.reason) != Some(reason) {
+            self.hold = Some(Hold {
+                reason,
+                since_ms: now,
+            });
+        }
+    }
+
+    /// Is any item due?
+    pub fn has_due(&self) -> bool {
+        self.items.iter().any(|p| p.due)
+    }
+
+    /// Items in flight that were not yet told.
+    pub fn untold_inflight(&self) -> impl Iterator<Item = &InFlight<I>> {
+        self.inflight.iter().filter(|f| !f.told)
+    }
+
+    /// Take every waiting item for a delivery: due items first, otherwise in
+    /// the order they arrived.
+    pub fn take_items(&mut self) -> Vec<Pending<I>> {
+        let mut items = std::mem::take(&mut self.items);
+        items.sort_by_key(|p| !p.due);
+        items
+    }
+
+    /// Remove and return the in-flight entries `pick` selects.
+    pub fn drain_inflight(&mut self, pick: impl Fn(&InFlight<I>) -> bool) -> Vec<InFlight<I>> {
+        let (taken, kept): (Vec<InFlight<I>>, Vec<InFlight<I>>) =
+            std::mem::take(&mut self.inflight)
+                .into_iter()
+                .partition(|f| pick(f));
+        self.inflight = kept;
+        taken
+    }
+
+    /// Nothing waiting, nothing in flight.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.inflight.is_empty() && self.window.is_none()
+    }
+
+    /// Keep at most [`MAX_RIDE_ALONG`] items: the oldest that are not due go
+    /// first. A due item is never dropped here.
+    fn trim_ride_alongs(&mut self) {
+        while self.items.len() > MAX_RIDE_ALONG {
+            let oldest = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !p.due)
+                .min_by_key(|(_, p)| p.updated_ms)
+                .map(|(i, _)| i);
+            match oldest {
+                Some(i) => {
+                    self.items.remove(i);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+impl<I: Item> Bucket<I> {
+    /// Add `state` for the subject `snapshot` describes. `due` marks a change
+    /// that must be delivered. Returns whether it changed anything (a repeat
+    /// of the subject's newest state does not).
+    pub fn add(&mut self, snapshot: I, state: I::State, due: bool, now: i64) -> bool {
+        let changed = match self
+            .items
+            .iter_mut()
+            .find(|p| p.item.subject() == snapshot.subject())
+        {
+            Some(p) => {
+                let repeat = p.item.states().last() == Some(&state);
+                if !repeat {
+                    p.item.states_mut().push(state);
+                }
+                p.item.refresh(snapshot);
+                p.due |= due;
+                p.updated_ms = now;
+                !repeat
+            }
+            None => {
+                let mut item = snapshot;
+                *item.states_mut() = vec![state];
+                self.items.push(Pending {
+                    item,
+                    due,
+                    updated_ms: now,
+                });
+                true
+            }
+        };
+        self.trim_ride_alongs();
+        changed
+    }
+
+    /// Hand `items` to the session as generation `gen`. One element per
+    /// subject: a subject whose message still waits in the session's queue
+    /// gains the new states in place of a second element.
+    pub fn put_in_flight(&mut self, items: Vec<Pending<I>>, gen: u64, now: i64) {
+        for p in items {
+            match self
+                .inflight
+                .iter_mut()
+                .find(|f| !f.told && f.item.subject() == p.item.subject())
+            {
+                Some(f) => {
+                    append_states(f.item.states_mut(), p.item.states());
+                    f.item.refresh(p.item);
+                    f.due |= p.due;
+                    f.gen = gen;
+                    f.at_ms = now;
+                }
+                None => self.inflight.push(InFlight {
+                    gen,
+                    item: p.item,
+                    due: p.due,
+                    at_ms: now,
+                    told: false,
+                }),
+            }
+        }
+    }
+
+    /// Move the in-flight entries `pick` selects back to the waiting items.
+    /// Returns whether any moved.
+    pub fn take_back(&mut self, pick: impl Fn(&InFlight<I>) -> bool) -> bool {
+        let back = self.drain_inflight(pick);
+        if back.is_empty() {
+            return false;
+        }
+        self.restore(back.into_iter().map(Pending::from).collect());
+        true
+    }
+
+    /// Put items back (a delivery that could not be made), merging with
+    /// whatever arrived meanwhile.
+    pub fn restore(&mut self, items: Vec<Pending<I>>) {
+        for back in items.into_iter().rev() {
+            match self
+                .items
+                .iter_mut()
+                .find(|p| p.item.subject() == back.item.subject())
+            {
+                Some(p) => {
+                    let mut states = back.item.states().to_vec();
+                    append_states(&mut states, p.item.states());
+                    *p.item.states_mut() = states;
+                    p.due |= back.due;
+                }
+                None => self.items.insert(0, back),
+            }
+        }
+    }
+
+    /// Forget everything waiting and in flight; returns what was dropped.
+    pub fn clear(&mut self) -> Vec<I> {
+        let mut gone: Vec<I> = self.items.drain(..).map(|p| p.item).collect();
+        gone.extend(self.inflight.drain(..).filter(|f| !f.told).map(|f| f.item));
+        self.window = None;
+        self.hold = None;
+        gone
+    }
+}
