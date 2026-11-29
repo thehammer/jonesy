@@ -12,7 +12,9 @@
 //! * A quiet change with no window open is kept (the newest
 //!   [`MAX_RIDE_ALONG`] subjects) and rides along in the next delivery.
 //! * Items handed to the session but not yet written are "in flight", tagged
-//!   with the generation of the message that carries them.
+//!   with the generation of the message that carries them. One subject may have
+//!   two entries: one in a message the session already wrote and whose turn has
+//!   not started (its echo is pending), and one in the message that waits.
 
 use serde::{Deserialize, Serialize};
 
@@ -171,6 +173,13 @@ fn append_states<S: Clone + PartialEq>(onto: &mut Vec<S>, states: &[S]) {
             onto.push(s.clone());
         }
     }
+}
+
+/// `newer`, a later snapshot of the same subject, joins `onto`: its states
+/// follow, and everything else is taken from it.
+fn absorb<I: Item>(onto: &mut I, newer: I) {
+    append_states(onto.states_mut(), newer.states());
+    onto.refresh(newer);
 }
 
 impl<I> Bucket<I> {
@@ -340,32 +349,71 @@ impl<I: Item> Bucket<I> {
         changed
     }
 
-    /// Hand `items` to the session as generation `gen`. One element per
-    /// subject: a subject whose message still waits in the session's queue
-    /// gains the new states in place of a second element.
+    /// Hand `items` to the session as generation `gen`: one in-flight entry per
+    /// item. An entry is never merged into an earlier one, even for the same
+    /// subject: the earlier one may be in a message the session already wrote.
+    /// What a replacing message holds is worked out by
+    /// [`merged_with`](Self::merged_with) and settled by
+    /// [`fold_into`](Self::fold_into) once the session says it replaced one.
     pub fn put_in_flight(&mut self, items: Vec<Pending<I>>, gen: u64, now: i64) {
         for p in items {
-            match self
-                .inflight
-                .iter_mut()
-                .find(|f| !f.told && f.item.subject() == p.item.subject())
-            {
-                Some(f) => {
-                    append_states(f.item.states_mut(), p.item.states());
-                    f.item.refresh(p.item);
-                    f.due |= p.due;
-                    f.gen = gen;
-                    f.at_ms = now;
-                }
-                None => self.inflight.push(InFlight {
-                    gen,
-                    item: p.item,
-                    due: p.due,
-                    at_ms: now,
-                    told: false,
-                }),
+            self.inflight.push(InFlight {
+                gen,
+                item: p.item,
+                due: p.due,
+                at_ms: now,
+                told: false,
+            });
+        }
+    }
+
+    /// What a message replacing the waiting one says: the untold entries of
+    /// generation `gen` (the message believed to wait) with `fresh` merged in,
+    /// per subject, as clones for rendering. The entries come first, in order;
+    /// a fresh item of a subject already there joins it; the rest follow. With
+    /// no such entries this is exactly `fresh`.
+    pub fn merged_with(&self, gen: u64, fresh: &[Pending<I>]) -> Vec<I> {
+        let mut merged: Vec<I> = self
+            .inflight
+            .iter()
+            .filter(|f| !f.told && f.gen == gen)
+            .map(|f| f.item.clone())
+            .collect();
+        for p in fresh {
+            match merged.iter_mut().find(|m| m.subject() == p.item.subject()) {
+                Some(m) => absorb(m, p.item.clone()),
+                None => merged.push(p.item.clone()),
             }
         }
+        merged
+    }
+
+    /// A message of generation `gen` replaced the one of generation `from`:
+    /// the untold entries of `from` take `gen`, and absorb the entry of `gen`
+    /// for the same subject, if there is one (it keeps its place). Other
+    /// generations are left alone.
+    pub fn fold_into(&mut self, from: u64, gen: u64) {
+        if from == gen {
+            return;
+        }
+        let mut newer = self.drain_inflight(|f| !f.told && f.gen == gen);
+        for older in self
+            .inflight
+            .iter_mut()
+            .filter(|f| !f.told && f.gen == from)
+        {
+            older.gen = gen;
+            if let Some(at) = newer
+                .iter()
+                .position(|n| n.item.subject() == older.item.subject())
+            {
+                let n = newer.remove(at);
+                absorb(&mut older.item, n.item);
+                older.due |= n.due;
+                older.at_ms = n.at_ms;
+            }
+        }
+        self.inflight.extend(newer);
     }
 
     /// Move the in-flight entries `pick` selects back to the waiting items.

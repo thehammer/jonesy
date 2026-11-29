@@ -17,6 +17,15 @@
 //!   idle the message starts a turn ([`Outcome::Woke`]); if it was busy the
 //!   message waits behind the turn ([`Outcome::Queued`]), and a later delivery
 //!   replaces it with a merged one ([`Outcome::Replaced`]).
+//! * A message the session has taken is never handed to it again, unless the
+//!   engine has positive reason to believe it was lost (a newer message's
+//!   event turn started while it was still untold). Only the newest message
+//!   handed over can be waiting in the session's queue: the outcome of each
+//!   hand-over settles that (an earlier message was written, replaced or lost).
+//!   So the merged text of a hand-over holds what waits (the previous
+//!   generation's untold items) plus the fresh items, never what was written
+//!   and whose turn has not started yet. When the previous outcome is not
+//!   applied yet, nothing is known to wait and the merged text is the fresh one.
 //! * An actor in a turn that one of these messages began (an *event turn*)
 //!   gets nothing more until the turn ends.
 //! * At most [`crate::limits::MAX_EVENT_TURNS_PER_HOUR`] event turns per
@@ -228,8 +237,9 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Hand the actor's session a message. `fresh` tells what this delivery
-    /// adds; `merged` also tells what an earlier, still unwritten message
-    /// said, and replaces that message if it is still waiting. Report what
+    /// adds; `merged` also tells what the *waiting* message said, and replaces
+    /// that message if it is still waiting. It never tells what was already
+    /// written, and equals `fresh` when nothing is known to wait. Report what
     /// happened with [`Delivery::delivered`].
     Deliver {
         actor: String,
@@ -383,8 +393,10 @@ pub struct Delivery<I: Item> {
     /// Each actor's last event turn, once over.
     ended_turns: HashMap<String, EndedTurn>,
     /// Deliveries handed to the caller whose outcome is not applied yet:
-    /// `(actor, generation)`.
-    unsettled: HashSet<(String, u64)>,
+    /// `(actor, generation)`, with the generation whose items that delivery's
+    /// merged text included (`None`: the merged text was the fresh one). A
+    /// `Replaced` outcome folds exactly that generation into this one.
+    unsettled: HashMap<(String, u64), Option<u64>>,
     /// Of those, the ones whose event turn started before the outcome came.
     early_started: HashSet<(String, u64)>,
     /// What is kept needs writing.
@@ -426,7 +438,7 @@ impl<I: Item> Delivery<I> {
             closed: HashSet::new(),
             turns: HashMap::new(),
             ended_turns: HashMap::new(),
-            unsettled: HashSet::new(),
+            unsettled: HashMap::new(),
             early_started: HashSet::new(),
             dirty: false,
             changed: false,
@@ -802,18 +814,26 @@ impl<I: Item> Delivery<I> {
 
     /// Turn what is due for `actor` into the next generation's message.
     fn hand_over<H: Host<I>>(&mut self, host: &mut H, actor: &str, now: i64) -> Effect {
+        // Only the previous generation can be waiting in the session's queue.
+        // If its outcome is not applied yet, whether it waits is not known.
+        let prev = self.actor(actor).bucket.gen;
+        let prev_settled = !self.unsettled.contains_key(&(actor.to_owned(), prev));
         let bucket = &mut self.actor(actor).bucket;
         bucket.gen += 1;
         let gen = bucket.gen;
         let items = bucket.take_items();
         let fresh_items: Vec<I> = items.iter().map(|p| p.item.clone()).collect();
+        let covers = (prev > 0 && prev_settled).then_some(prev);
+        let merged_items = match covers {
+            Some(prev) => bucket.merged_with(prev, &items),
+            None => fresh_items.clone(),
+        };
         bucket.put_in_flight(items, gen, now);
-        let merged_items: Vec<I> = bucket.untold_inflight().map(|f| f.item.clone()).collect();
         let merged = host.render(&merged_items);
         let fresh = host.render(&fresh_items);
         bucket.hold = None;
         bucket.window = None;
-        self.unsettled.insert((actor.to_owned(), gen));
+        self.unsettled.insert((actor.to_owned(), gen), covers);
         for item in &fresh_items {
             self.record(
                 host,
@@ -846,14 +866,16 @@ impl<I: Item> Delivery<I> {
         now: i64,
     ) {
         let key = (actor.to_owned(), gen);
-        self.unsettled.remove(&key);
+        // The generation whose items this delivery's merged text included.
+        let covered = self.unsettled.remove(&key).flatten();
         // The turn that message began may have started before this outcome
         // was applied: it left the items for this call to tell.
         let started = self.early_started.remove(&key);
-        // A new message that began a turn on its own (it did not replace an
-        // older one) found older untold items lost with a cleared queue; the
-        // start left them for this call (`event_turn_started`).
-        let sweep_older = started && matches!(outcome, Some(Outcome::Woke | Outcome::Queued));
+        // A message whose turn started found older untold items lost with a
+        // cleared queue (their own turns would have started first), unless
+        // this outcome folded them in; the start left them for this call
+        // (`event_turn_started`).
+        let sweep_older = started && outcome.is_some();
         let Some(record) = self.actors.get_mut(actor) else {
             return;
         };
@@ -875,10 +897,10 @@ impl<I: Item> Delivery<I> {
                 self.told(host, actor, &told, true, now);
             }
             Some(outcome @ (Outcome::Queued | Outcome::Replaced)) => {
-                if outcome == Outcome::Replaced {
-                    for f in record.bucket.inflight.iter_mut().filter(|f| !f.told) {
-                        f.gen = gen;
-                    }
+                if let (Outcome::Replaced, Some(prev)) = (outcome, covered) {
+                    // The waiting message now holds the merged text: what it
+                    // carried is carried by this generation.
+                    record.bucket.fold_into(prev, gen);
                 }
                 if started {
                     let told: Vec<I> = record
@@ -1053,7 +1075,7 @@ impl<I: Item> Delivery<I> {
         self.ended_turns.remove(actor);
         // The outcome of the delivery that began this turn is not applied
         // yet: leave its items for that call, which knows if it woke.
-        let early = self.unsettled.contains(&(actor.to_owned(), gen));
+        let early = self.unsettled.contains_key(&(actor.to_owned(), gen));
         if early {
             self.early_started.insert((actor.to_owned(), gen));
         }
@@ -1198,13 +1220,15 @@ impl<I: Item> Delivery<I> {
 
     /// Take back what waits for `actor` about `subject`: the subject is no
     /// longer the actor's to hear about (it stopped following it). What waits
-    /// is forgotten. If a message handed to the session and not yet written
-    /// carried it, that message is taken back ([`Effect::Withdraw`]) and
-    /// whatever else it carried is delivered again without it.
+    /// is forgotten, in every message not yet told (an older one may be lost,
+    /// and is not to be sent again). If the newest message handed to the
+    /// session carried it, that message is taken back ([`Effect::Withdraw`])
+    /// and whatever else it carried is delivered again without it. An older
+    /// message is never taken back: only the newest can be waiting.
     ///
-    /// Turn events reach the engine after the fact, so that message may
+    /// Turn events reach the engine after the fact, so the newest message may
     /// already be written when this is called. The withdrawal then finds
-    /// nothing, and what else the message carried is told a second time.
+    /// nothing, and what else it carried is told a second time.
     pub fn retract<H: Host<I>>(
         &mut self,
         host: &mut H,
@@ -1220,16 +1244,17 @@ impl<I: Item> Delivery<I> {
             .into_iter()
             .partition(|p| p.item.subject() == subject);
         bucket.items = kept;
+        let newest = bucket.gen;
         let flying = bucket.drain_inflight(|f| !f.told && f.item.subject() == subject);
-        let was_in_flight = !flying.is_empty();
+        let was_in_flight = flying.iter().any(|f| f.gen == newest);
         let mut gone: Vec<I> = waiting.into_iter().map(|p| p.item).collect();
         gone.extend(flying.into_iter().map(|f| f.item));
         if gone.is_empty() {
             return Vec::new();
         }
         if was_in_flight {
-            // Whatever else that message carried waits again.
-            bucket.take_back(|f| !f.told);
+            // Whatever else the newest message carried waits again.
+            bucket.take_back(|f| !f.told && f.gen == newest);
         }
         if !bucket.has_due() && bucket.window.is_none() {
             bucket.hold = None;
