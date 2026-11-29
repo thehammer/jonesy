@@ -114,8 +114,10 @@ struct Rig {
     sent: Vec<Sent>,
     withdrawn: Vec<String>,
     session: Session,
-    /// A message waits in the session's queue.
-    queued: bool,
+    /// The message in the session's queue: its generation and text.
+    waiting: Option<(u64, String)>,
+    /// What the session wrote to its agent, in order.
+    written: Vec<(u64, String)>,
 }
 
 impl Rig {
@@ -131,7 +133,8 @@ impl Rig {
             sent: Vec::new(),
             withdrawn: Vec::new(),
             session: Session::Idle,
-            queued: false,
+            waiting: None,
+            written: Vec::new(),
         }
     }
 
@@ -139,7 +142,7 @@ impl Rig {
         for effect in effects {
             match effect {
                 Effect::Withdraw { actor } => {
-                    self.queued = false;
+                    self.waiting = None;
                     self.withdrawn.push(actor);
                 }
                 Effect::Deliver {
@@ -150,10 +153,16 @@ impl Rig {
                 } => {
                     let outcome = match self.session {
                         Session::Gone => None,
-                        Session::Idle => Some(Outcome::Woke),
-                        Session::Busy if self.queued => Some(Outcome::Replaced),
+                        Session::Idle => {
+                            self.written.push((gen, fresh.clone()));
+                            Some(Outcome::Woke)
+                        }
+                        Session::Busy if self.waiting.is_some() => {
+                            self.waiting = Some((gen, merged.clone()));
+                            Some(Outcome::Replaced)
+                        }
                         Session::Busy => {
-                            self.queued = true;
+                            self.waiting = Some((gen, fresh.clone()));
                             Some(Outcome::Queued)
                         }
                     };
@@ -231,7 +240,7 @@ impl Rig {
             .find(|s| s.actor == actor)
             .map(|s| s.gen)
             .expect("a message was sent");
-        self.queued = false;
+        self.waiting = None;
         self.turn(
             actor,
             Turn::Started {
@@ -239,6 +248,32 @@ impl Rig {
             },
         );
         self.turn(actor, Turn::Completed);
+    }
+
+    /// The current turn ended and the session wrote the waiting message to its
+    /// agent; the agent has not echoed it yet. Returns its generation.
+    fn session_writes(&mut self) -> u64 {
+        let (gen, text) = self.waiting.take().expect("a message waits");
+        self.written.push((gen, text));
+        gen
+    }
+
+    /// The agent's turn for message `gen` starts.
+    fn echo(&mut self, actor: &str, gen: u64) {
+        self.turn(
+            actor,
+            Turn::Started {
+                author: Author::Event { gen },
+            },
+        );
+    }
+
+    /// How often `needle` appears in what the session wrote.
+    fn written_count(&self, needle: &str) -> usize {
+        self.written
+            .iter()
+            .map(|(_, text)| text.matches(needle).count())
+            .sum()
     }
 
     fn user_turn(&mut self, actor: &str) {
@@ -475,7 +510,7 @@ fn a_message_lost_when_the_session_exits_waits_for_the_next_turn() {
     r.change(A, "s1", "done", true);
     r.after(WINDOW_QUIET_MS);
     assert_eq!(r.sent.len(), 1);
-    r.queued = false;
+    r.waiting = None;
     r.turn(A, Turn::Exited);
     assert_eq!(
         r.status("s1"),
@@ -638,7 +673,7 @@ fn what_was_queued_but_unwritten_survives_a_restart_and_is_delivered_once() {
     r2.user_turn(A);
     assert_eq!(r2.fresh(), ["s1=done"]);
     let gen = r2.sent[0].gen;
-    r2.queued = false;
+    r2.waiting = None;
     r2.turn(
         A,
         Turn::Started {
@@ -648,6 +683,271 @@ fn what_was_queued_but_unwritten_survives_a_restart_and_is_delivered_once() {
     r2.turn(A, Turn::Completed);
     r2.after(HOUR_MS);
     assert_eq!(r2.sent.len(), 1, "exactly once");
+    assert_eq!(r2.status("s1"), (Status::Told, None));
+}
+
+// ── what waits, and what was written ─────────────────────────────────────────
+
+/// A waking change of `subject`, delivered when its window closes.
+fn hand(r: &mut Rig, subject: &str, state: &str) {
+    r.change(A, subject, state, true);
+    r.after(WINDOW_QUIET_MS);
+}
+
+/// The states each `Told` record of `subject` carried, in order.
+fn told_states(r: &Rig, subject: &str) -> Vec<Vec<String>> {
+    r.host.history[subject]
+        .iter()
+        .filter(|e| e.status == Status::Told)
+        .map(|e| e.states.clone())
+        .collect()
+}
+
+#[test]
+fn a_hand_over_never_rewrites_one_the_session_already_wrote_while_its_echo_is_pending() {
+    let mut r = Rig::new();
+    r.session = Session::Busy;
+    hand(&mut r, "s1", "done");
+    let g1 = r.session_writes();
+    hand(&mut r, "s2", "done");
+    assert_eq!(r.waiting, Some((2, "s2=done".into())), "queued: only s2");
+    hand(&mut r, "s3", "done");
+    let merged = &r.sent[2].merged;
+    assert_eq!(
+        merged, "s2=done s3=done",
+        "what waits, not what was written"
+    );
+    assert_eq!(r.sent[2].fresh, "s3=done");
+
+    r.echo(A, g1);
+    assert_eq!(r.status("s1"), (Status::Told, None));
+    assert_eq!(r.status("s2").0, Status::Held);
+    r.turn(A, Turn::Completed);
+    let g3 = r.session_writes();
+    r.echo(A, g3);
+    r.turn(A, Turn::Completed);
+    for s in ["s1", "s2", "s3"] {
+        assert_eq!(r.written_count(&format!("{s}=")), 1, "{s} written once");
+        assert_eq!(r.status(s), (Status::Told, None));
+    }
+    r.after(HOUR_MS);
+    assert_eq!(r.sent.len(), 3, "nothing more is sent");
+    assert!(r.waiting.is_none());
+}
+
+#[test]
+fn one_subject_in_a_written_message_and_in_the_waiting_one_is_told_each_state_once_in_order() {
+    let mut r = Rig::new();
+    r.session = Session::Busy;
+    hand(&mut r, "s1", "first");
+    let g1 = r.session_writes();
+    hand(&mut r, "s1", "second");
+    r.change(A, "s1", "third", true);
+    r.change(A, "s2", "done", true);
+    r.after(WINDOW_QUIET_MS);
+    assert_eq!(r.sent[2].merged, "s1=second>third s2=done");
+
+    r.echo(A, g1);
+    r.turn(A, Turn::Completed);
+    let g3 = r.session_writes();
+    r.echo(A, g3);
+    r.turn(A, Turn::Completed);
+    assert_eq!(
+        told_states(&r, "s1"),
+        vec![
+            vec!["first".to_string()],
+            vec!["second".into(), "third".into()]
+        ]
+    );
+    for state in ["first", "second", "third"] {
+        assert_eq!(r.written_count(state), 1, "{state} written once");
+    }
+    r.after(HOUR_MS);
+    assert_eq!(r.sent.len(), 3);
+}
+
+#[test]
+fn a_turn_of_another_author_in_the_gap_changes_nothing_about_what_is_told() {
+    let mut r = Rig::new();
+    r.session = Session::Busy;
+    hand(&mut r, "s1", "done");
+    let g1 = r.session_writes();
+    let other = |r: &mut Rig| {
+        r.turn(
+            A,
+            Turn::Started {
+                author: Author::Other,
+            },
+        );
+        r.turn(A, Turn::Completed);
+    };
+    other(&mut r);
+    hand(&mut r, "s2", "done");
+    other(&mut r);
+    hand(&mut r, "s3", "done");
+    r.echo(A, g1);
+    r.turn(A, Turn::Completed);
+    let g3 = r.session_writes();
+    r.echo(A, g3);
+    r.turn(A, Turn::Completed);
+    for s in ["s1", "s2", "s3"] {
+        assert_eq!(r.written_count(&format!("{s}=")), 1, "{s} written once");
+        assert_eq!(r.status(s), (Status::Told, None));
+    }
+    r.after(HOUR_MS);
+    assert_eq!(r.sent.len(), 3);
+}
+
+#[test]
+fn a_message_lost_with_a_cleared_queue_is_sent_again_when_a_newer_ones_turn_starts() {
+    let mut r = Rig::new();
+    r.session = Session::Busy;
+    hand(&mut r, "s1", "done");
+    r.waiting = None; // the queue was cleared without writing
+    hand(&mut r, "s2", "done");
+    assert_eq!(r.sent[1].fresh, "s2=done");
+    let g2 = r.session_writes();
+    r.echo(A, g2);
+    assert_eq!(r.status("s1"), (Status::Held, Some(Reason::Busy)));
+    assert_eq!(r.status("s2"), (Status::Told, None));
+    r.turn(A, Turn::Completed);
+    assert_eq!(r.sent.len(), 3, "sent again once the turn is over");
+    assert_eq!(r.sent[2].fresh, "s1=done");
+    let g3 = r.session_writes();
+    r.echo(A, g3);
+    r.turn(A, Turn::Completed);
+    assert_eq!(r.status("s1"), (Status::Told, None));
+    r.after(HOUR_MS);
+    assert_eq!(r.sent.len(), 3);
+    assert_eq!(r.written_count("s1="), 1);
+}
+
+/// Hand `subject` over without waiting for its outcome.
+fn hand_unsettled(r: &mut Rig, subject: &str, state: &str) -> Effect {
+    r.change(A, subject, state, true);
+    r.now += WINDOW_QUIET_MS;
+    let mut effects = r.d.tick(&mut r.host, r.now);
+    assert_eq!(effects.len(), 1);
+    effects.remove(0)
+}
+
+#[test]
+fn a_replacement_the_engine_did_not_expect_repeats_nothing_and_loses_nothing() {
+    let mut r = Rig::new();
+    r.session = Session::Busy;
+    let Effect::Deliver { gen: g1, .. } = hand_unsettled(&mut r, "s1", "done") else {
+        panic!("a delivery")
+    };
+    let Effect::Deliver {
+        gen: g2,
+        merged,
+        fresh,
+        ..
+    } = hand_unsettled(&mut r, "s2", "done")
+    else {
+        panic!("a delivery")
+    };
+    assert_eq!(merged, fresh, "whether g1 waits is not known yet");
+    assert_eq!(merged, "s2=done");
+
+    // g1 was queued, and g2 replaced it: the session holds only g2's text.
+    r.d.delivered(&mut r.host, A, g1, Some(Outcome::Queued), r.now);
+    r.d.delivered(&mut r.host, A, g2, Some(Outcome::Replaced), r.now);
+    r.waiting = Some((g2, merged));
+    let g = r.session_writes();
+    r.echo(A, g);
+    assert_eq!(r.status("s2"), (Status::Told, None));
+    assert_eq!(
+        r.status("s1").0,
+        Status::Held,
+        "lost with the replaced message"
+    );
+    r.turn(A, Turn::Completed);
+    assert_eq!(r.sent.len(), 1, "run() was not used for the first two");
+    let g3 = r.session_writes();
+    r.echo(A, g3);
+    r.turn(A, Turn::Completed);
+    assert_eq!(r.written_count("s1="), 1, "sent once, after the turn");
+    assert_eq!(r.written_count("s2="), 1);
+    assert_eq!(r.status("s1"), (Status::Told, None));
+    r.after(HOUR_MS);
+    assert_eq!(r.sent.len(), 1);
+}
+
+#[test]
+fn a_message_the_engine_thought_was_waiting_but_was_written_is_told_once_by_its_own_turn() {
+    let mut r = Rig::new();
+    r.session = Session::Busy;
+    hand(&mut r, "s1", "done");
+    let g1 = r.session_writes();
+    hand(&mut r, "s2", "done");
+    assert!(
+        r.sent[1].merged.contains("s1=done"),
+        "the engine believed g1 waited"
+    );
+    assert_eq!(
+        r.waiting,
+        Some((2, "s2=done".into())),
+        "the session queued it"
+    );
+    r.echo(A, g1);
+    r.turn(A, Turn::Completed);
+    let g2 = r.session_writes();
+    r.echo(A, g2);
+    r.turn(A, Turn::Completed);
+    assert_eq!(r.written_count("s1="), 1);
+    assert_eq!(r.written_count("s2="), 1);
+    assert_eq!(r.status("s1"), (Status::Told, None));
+    assert_eq!(r.status("s2"), (Status::Told, None));
+    r.after(HOUR_MS);
+    assert_eq!(r.sent.len(), 2, "nothing re-sent");
+}
+
+#[test]
+fn merged_is_fresh_when_nothing_is_known_to_wait() {
+    let mut r = Rig::new();
+    hand(&mut r, "s1", "done");
+    assert_eq!(
+        r.written.len(),
+        1,
+        "woke the session; its turn has not started"
+    );
+    r.session = Session::Busy;
+    hand(&mut r, "s2", "done");
+    assert_eq!(r.sent[1].merged, r.sent[1].fresh);
+    assert_eq!(r.sent[1].merged, "s2=done");
+}
+
+#[test]
+fn two_messages_for_one_subject_in_flight_come_back_once_and_in_order_after_a_restart() {
+    let mut r = Rig::new();
+    r.session = Session::Busy;
+    hand(&mut r, "s1", "one");
+    r.session_writes();
+    hand(&mut r, "s1", "two");
+    assert_eq!(r.d.actors()[A].bucket.inflight.len(), 2);
+
+    let kept = serde_json::to_string(r.d.actors()).unwrap();
+    let actors: BTreeMap<String, ActorRecord<Note>> = serde_json::from_str(&kept).unwrap();
+    let ledger = std::mem::take(&mut r.host);
+    let mut r2 = Rig::over(true, actors, r.now + MIN);
+    r2.host = ledger;
+    let bucket = &r2.d.actors()[A].bucket;
+    assert_eq!(bucket.items.len(), 1, "one element for the subject");
+    assert_eq!(bucket.items[0].item.states, ["one", "two"]);
+    assert_eq!(bucket.hold.unwrap().reason, HoldReason::SessionNotRunning);
+    assert!(bucket.inflight.is_empty());
+
+    r2.after(10 * MIN);
+    assert!(r2.sent.is_empty());
+    r2.session = Session::Busy;
+    r2.user_turn(A);
+    assert_eq!(r2.fresh(), ["s1=one>two"]);
+    let g = r2.session_writes();
+    r2.echo(A, g);
+    r2.turn(A, Turn::Completed);
+    r2.after(HOUR_MS);
+    assert_eq!(r2.sent.len(), 1, "sent once");
     assert_eq!(r2.status("s1"), (Status::Told, None));
 }
 
