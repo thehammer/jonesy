@@ -48,7 +48,8 @@ flowchart TB
 | Delivery engine | Built (`jonesy-core::delivery`); extracted from a host that ran this logic in production |
 | GitHub source: pull request outcomes | Built (`jonesy-github`) |
 | Durable log, cursors, stored claims | Designed |
-| Signature verification and dedupe at ingest | Designed |
+| Dedupe by source and id (in memory, bounded) | Built (`jonesy-core::hub`) |
+| Signature verification at ingest | Designed |
 | Rules for unclaimed events, spawn | Designed |
 | Claim expiry, explicit claims, claims from observed actions | Designed |
 | Sink contract, the origin record on a turn | Designed (one host implements a sink privately) |
@@ -83,6 +84,7 @@ to the actor, so they survive the session stopping and starting.
 ```rust
 pub struct Event {
     pub source: String,           // "github"
+    pub id: Option<String>,       // the source's name for this occurrence; None: never deduplicated
     pub kind: String,             // "pull_request.merged"
     pub subject: String,          // "github://owner/repo/pull/12"
     pub time_ms: i64,
@@ -90,6 +92,7 @@ pub struct Event {
     pub content: Option<Content>, // text a third party wrote, with its trust
     pub waking: bool,             // must be delivered, or only rides along
     pub stage: Option<u8>,        // for outcomes reported more than once
+    pub append: bool,             // the subject is a log: one more entry, not a replacement
 }
 ```
 
@@ -112,10 +115,37 @@ hears a staged event only if its stage is higher. So "closed" (1) then
 "merged" (2) are both told, a repeat says nothing, and "closed" after "merged"
 says nothing. Sources stay stateless.
 
-Planned additions, following [CloudEvents](https://cloudevents.io/) for the
-base attributes: an event `id`, a `verification` record (how the source proved
-the event is genuine), a `dataclass`, and `caused_by` (the actor whose action
-produced the event, for the loop guard).
+`id` is what the source calls this occurrence (a webhook delivery's id, an
+object's own id), unique together with `source`. The hub remembers the
+`(subject, source, id)` of what it has been given, in memory and bounded
+(4096 keys, oldest forgotten first), and drops a repeat before it is shown to
+an observer or routed to a claim: no state, no entry, no window, no wake. The
+first report is remembered whether or not anyone claimed it, so an actor that
+claims a subject after an occurrence was first reported is not told it when it
+is reported again with the same id. A source that re-reports a standing state
+so that late claimers hear it should leave `id` as `None` for those reports,
+or give each its own id. `None` means never deduplicated. Like claims, the
+memory is lost on restart, and a redelivery after one is told again; the
+durable log is where it would live. `id` and `stage` work together: `id` for
+"the same occurrence", `stage` for "an older outcome after a newer one".
+
+The envelope follows [CloudEvents](https://cloudevents.io/) where it can, with
+its own names:
+
+| Here | CloudEvents |
+| --- | --- |
+| `id` | `id` |
+| `source` | `source` |
+| `kind` | `type` |
+| `subject` | `subject` |
+| `time_ms` | `time` (milliseconds since the epoch here, RFC 3339 there) |
+
+CloudEvents is used at the edges (a source reading one, a sink writing one);
+the Rust envelope keeps its names.
+
+Planned additions: a `verification` record (how the source proved the event is
+genuine), a `dataclass`, and `caused_by` (the actor whose action produced the
+event, for the loop guard).
 
 ## Claims
 
@@ -192,7 +222,9 @@ its own action.
 Design rules for sources:
 
 - **Both paths.** A source that has webhooks also polls, slowly, because
-  webhooks get lost. Staged events make the overlap harmless.
+  webhooks get lost. Staged events make the overlap harmless, and an id
+  both paths can compute (the GitHub source's `outcome_id`) makes any repeat
+  harmless, not only staged ones.
 - **A source is small.** Parse, verify, detect change. Persistence, retries,
   dedupe, routing and policy belong to the hub.
 - **Declare the lanes.** A source says which fields are facts and which are
@@ -518,6 +550,8 @@ webhooks while laptops sleep and forwarding them to whichever holds the claim.
 - **A hub between standards, not a new protocol.** CloudEvents for the
   envelope's base, Standard Webhooks for signing, MCP Events as both a source
   and a sink, and agent runtimes' own push channels as sinks.
+- **CloudEvents at the edges only.** The envelope keeps its own names and has
+  adopted `id`.
 - **Apache-2.0**, for the patent grant and built-in contribution terms.
 
 ## Roadmap

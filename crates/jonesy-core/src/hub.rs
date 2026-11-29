@@ -26,8 +26,25 @@
 //! for every event under a subject prefix, whoever claimed it, and gets no
 //! batching, holds or caps. Agents and the operator's views are then fed from
 //! the same plane.
+//!
+//! # Repeats
+//!
+//! An event that carries an [`Event::id`] is told once. The hub remembers the
+//! `(subject, source, id)` of what it has been given; a second report with the
+//! same key is a repeat. A repeat is shown to no observer and routed to no
+//! claim, so it changes nothing: no state, no entry, no window, no wake. The
+//! first report is remembered whether or not anyone claimed it, so an actor
+//! that claims a subject after an occurrence was first reported is not told it
+//! when it is reported again with the same id. A source that re-reports a
+//! standing state so that late claimers hear it should leave `id` as `None`
+//! for those reports, or give each its own id. An event without an id is never
+//! a repeat.
+//!
+//! The memory holds at most [`MAX_SEEN_IDS`] keys and forgets the oldest
+//! first. It has no clock, and like claims it lives in process only: after a
+//! restart, a redelivery is told again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::claims::{Claim, Claims};
 use crate::delivery::{ActorRecord, Author, Delivery, Effect, Host, Outcome, Policy, Turn};
@@ -93,6 +110,12 @@ pub trait Source {
 /// The lane for every subject no other lane was added for.
 pub const MAIN_LANE: &str = "main";
 
+/// How many `(subject, source, id)` keys the hub remembers for telling a
+/// repeat. Past this, the oldest is forgotten first.
+pub const MAX_SEEN_IDS: usize = 4096;
+
+type SeenKey = (String, String, String);
+
 /// An [`Effect`], and the lane whose message it is about. Report the outcome
 /// of a `Deliver` with that lane ([`Hub::delivered`]), and say which lane's
 /// message began a turn ([`Hub::on_turn`]).
@@ -118,6 +141,10 @@ pub struct Hub {
     /// Each observer and the subject prefix it watches.
     observers: Vec<(ObserverId, String)>,
     next_observer: u64,
+    /// Keys of events already given, oldest first, and the same keys for
+    /// lookup.
+    seen_order: VecDeque<SeenKey>,
+    seen: BTreeSet<SeenKey>,
 }
 
 impl Hub {
@@ -130,6 +157,8 @@ impl Hub {
             lanes: Vec::new(),
             observers: Vec::new(),
             next_observer: 0,
+            seen_order: VecDeque::new(),
+            seen: BTreeSet::new(),
         }
     }
 
@@ -386,8 +415,10 @@ impl Hub {
         for signal in signals {
             match signal {
                 Signal::Event(event) => {
-                    shown.extend(self.observed(&event));
-                    self.publish(host, &event, now);
+                    if self.first_report(&event) {
+                        shown.extend(self.observed(&event));
+                        self.route(host, &event, now);
+                    }
                 }
                 Signal::Gap { source } => shown.extend(self.observed_gap(&source)),
                 Signal::Claim(claim) => {
@@ -421,8 +452,35 @@ impl Hub {
 
     /// Route `event` to every claim that covers its subject. Returns how many
     /// claims it went to (a staged event a claim already heard does not
-    /// count; zero means nobody claimed it).
+    /// count; zero means nobody claimed it). A repeat (see the module doc)
+    /// goes to nobody and returns zero.
     pub fn publish<H: Host<EventItem>>(&mut self, host: &mut H, event: &Event, now: i64) -> usize {
+        if !self.first_report(event) {
+            return 0;
+        }
+        self.route(host, event, now)
+    }
+
+    /// `true` unless `event` repeats one already given. Remembers its key.
+    fn first_report(&mut self, event: &Event) -> bool {
+        let Some(id) = &event.id else {
+            return true;
+        };
+        let key = (event.subject.clone(), event.source.clone(), id.clone());
+        if self.seen.contains(&key) {
+            return false;
+        }
+        self.seen.insert(key.clone());
+        self.seen_order.push_back(key);
+        if self.seen_order.len() > MAX_SEEN_IDS {
+            if let Some(oldest) = self.seen_order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        true
+    }
+
+    fn route<H: Host<EventItem>>(&mut self, host: &mut H, event: &Event, now: i64) -> usize {
         let mut to: Vec<Claim> = Vec::new();
         for claim in self.claims.matching_mut(&event.subject) {
             if let Some(stage) = event.stage {

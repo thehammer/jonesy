@@ -6,7 +6,7 @@ use jonesy_core::batch::WINDOW_QUIET_MS;
 use jonesy_core::event::{render, render_element};
 use jonesy_core::{
     About, Claim, Content, Effect, Event, EventItem, Facts, Host, Hub, Level, Outcome, Reason,
-    Record, Signal, Source, Status, Trust,
+    Record, Signal, Source, Status, Trust, MAX_SEEN_IDS,
 };
 use serde_json::json;
 
@@ -50,6 +50,7 @@ impl Source for Jobs {
             Signal::Claim(Claim::new(owner, subject.clone())),
             Signal::Event(Event {
                 source: "jobs".into(),
+                id: None,
                 kind: format!("job.{state}"),
                 subject,
                 time_ms: now,
@@ -77,6 +78,7 @@ impl Source for Pulls {
     fn ingest(&mut self, (pull, merged): Self::Input<'_>, now: i64) -> Vec<Signal> {
         vec![Signal::Event(Event {
             source: "code".into(),
+            id: None,
             kind: if merged { "pull.merged" } else { "pull.closed" }.into(),
             subject: format!("code://{pull}"),
             time_ms: now,
@@ -182,6 +184,7 @@ fn an_unclaimed_event_reaches_nobody() {
     let mut r = Rig::new();
     let event = Event {
         source: "code".into(),
+        id: None,
         kind: "pull.merged".into(),
         subject: "code://acme/9".into(),
         time_ms: 0,
@@ -236,6 +239,171 @@ fn a_later_stage_is_news_and_an_earlier_one_is_not() {
     let msg = &r.sent[0].1;
     assert!(msg.contains("subject=\"code://acme/1\" state=\"pull.merged\" since=\"pull.closed\""));
     assert!(msg.contains("subject=\"code://acme/2\" state=\"pull.merged\">"));
+}
+
+// ── repeats ──────────────────────────────────────────────────────────────────
+
+/// An unstaged, waking event on `subject` from `source`, carrying `id`.
+fn reported(source: &str, subject: &str, id: Option<&str>) -> Event {
+    Event {
+        id: id.map(str::to_owned),
+        waking: true,
+        ..Event::new(source, "thing.happened", subject, 0)
+    }
+}
+
+#[test]
+fn an_event_reported_again_with_the_same_id_is_told_once() {
+    let mut r = Rig::new();
+    r.claim(Claim::new(A, "code://acme/1"));
+    let event = reported("code", "code://acme/1", Some("d1"));
+    assert_eq!(r.hub.publish(&mut r.host, &event, r.now), 1);
+    r.after(WINDOW_QUIET_MS);
+    assert_eq!(r.sent.len(), 1);
+    assert_eq!(r.hub.publish(&mut r.host, &event, r.now), 0);
+    r.after(10 * WINDOW_QUIET_MS);
+    assert_eq!(r.sent.len(), 1);
+}
+
+#[test]
+fn a_repeat_that_arrives_while_the_first_still_waits_adds_nothing() {
+    let mut r = Rig::new();
+    r.claim(Claim::new(A, "code://acme/1"));
+    let event = reported("code", "code://acme/1", Some("d1"));
+    r.hub.publish(&mut r.host, &event, r.now);
+    r.after(1_000);
+    assert_eq!(r.hub.publish(&mut r.host, &event, r.now), 0);
+    r.after(WINDOW_QUIET_MS);
+    assert_eq!(r.sent.len(), 1);
+    assert!(!r.sent[0].1.contains("since="), "{}", r.sent[0].1);
+}
+
+#[test]
+fn the_same_id_from_another_source_or_on_another_subject_is_another_event() {
+    let mut r = Rig::new();
+    r.claim(Claim::new(A, "code://acme/*"));
+    for (source, subject) in [
+        ("code", "code://acme/1"),
+        ("other", "code://acme/1"),
+        ("code", "code://acme/2"),
+    ] {
+        let event = reported(source, subject, Some("d1"));
+        assert_eq!(
+            r.hub.publish(&mut r.host, &event, r.now),
+            1,
+            "{source} {subject}"
+        );
+    }
+}
+
+#[test]
+fn an_event_without_an_id_is_never_taken_for_a_repeat() {
+    let mut r = Rig::new();
+    r.claim(Claim::new(A, "code://acme/1"));
+    let event = reported("code", "code://acme/1", None);
+    r.hub.publish(&mut r.host, &event, r.now);
+    r.after(WINDOW_QUIET_MS);
+    assert_eq!(r.hub.publish(&mut r.host, &event, r.now), 1);
+    r.after(WINDOW_QUIET_MS);
+    assert_eq!(r.sent.len(), 2);
+}
+
+#[test]
+fn a_repeat_is_shown_to_no_observer() {
+    let mut r = Rig::new();
+    let watching = r.hub.observe("code://");
+    let event = reported("code", "code://acme/1", Some("d1"));
+    let first = r
+        .hub
+        .apply(&mut r.host, vec![Signal::Event(event.clone())], 0);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, watching);
+    let second = r.hub.apply(&mut r.host, vec![Signal::Event(event)], 0);
+    assert!(second.is_empty());
+}
+
+#[test]
+fn a_repeat_of_an_event_nobody_claimed_is_still_a_repeat() {
+    let mut r = Rig::new();
+    let event = reported("code", "code://acme/1", Some("d1"));
+    assert_eq!(r.hub.publish(&mut r.host, &event, r.now), 0);
+    r.claim(Claim::new(A, "code://acme/1"));
+    assert_eq!(r.hub.publish(&mut r.host, &event, r.now), 0);
+    r.after(10 * WINDOW_QUIET_MS);
+    assert!(r.sent.is_empty());
+}
+
+#[test]
+fn the_hub_remembers_only_the_newest_ids() {
+    let mut r = Rig::new();
+    let watching = r.hub.observe("");
+    let shown = |r: &mut Rig, n: usize| {
+        let event = reported("code", "code://acme/1", Some(&format!("id{n}")));
+        r.hub
+            .apply(&mut r.host, vec![Signal::Event(event)], 0)
+            .iter()
+            .filter(|(o, _)| *o == watching)
+            .count()
+    };
+    for n in 0..=MAX_SEEN_IDS {
+        assert_eq!(shown(&mut r, n), 1);
+    }
+    assert_eq!(shown(&mut r, 0), 1, "the oldest was forgotten");
+    assert_eq!(shown(&mut r, MAX_SEEN_IDS), 0, "the newest is still held");
+}
+
+#[test]
+fn an_event_without_an_id_reads_and_writes_as_before() {
+    let plain = r#"{"source":"s","kind":"k","subject":"x://1","time_ms":3}"#;
+    let event: Event = serde_json::from_str(plain).unwrap();
+    assert_eq!(event.id, None);
+    let written = serde_json::to_value(&event).unwrap();
+    assert!(written.get("id").is_none());
+    let with = Event {
+        id: Some("d1".into()),
+        ..event
+    };
+    let back: Event = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+    assert_eq!(back, with);
+    assert_eq!(serde_json::to_value(&with).unwrap()["id"], "d1");
+}
+
+#[test]
+fn an_events_id_is_not_drawn() {
+    let item = |id: Option<&str>| {
+        let event = reported("code", "code://acme/1", id);
+        vec![EventItem {
+            facts: event.facts.clone(),
+            ..EventItem::new(event.subject.clone())
+        }]
+    };
+    assert_eq!(render(&item(Some("d1"))), render(&item(None)));
+    // And through the hub: what is sent does not mention it.
+    let mut r = Rig::new();
+    r.claim(Claim::new(A, "code://acme/1"));
+    let event = reported("code", "code://acme/1", Some("secret-id"));
+    r.hub.publish(&mut r.host, &event, r.now);
+    r.after(WINDOW_QUIET_MS);
+    assert!(!r.sent[0].1.contains("secret-id"));
+}
+
+#[test]
+fn event_new_leaves_everything_optional_empty() {
+    let e = Event::new("s", "k", "x://1", 5);
+    assert_eq!(
+        (
+            e.source.as_str(),
+            e.kind.as_str(),
+            e.subject.as_str(),
+            e.time_ms
+        ),
+        ("s", "k", "x://1", 5)
+    );
+    assert_eq!(e.id, None);
+    assert!(e.facts.is_empty());
+    assert_eq!(e.content, None);
+    assert!(!e.waking && !e.append);
+    assert_eq!(e.stage, None);
 }
 
 #[test]

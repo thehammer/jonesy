@@ -63,7 +63,11 @@ impl Source for Pulls {
     }
 
     fn ingest(&mut self, outcome: PullOutcome<'_>, now: i64) -> Vec<Signal> {
-        vec![Signal::Event(Event { /* kind, subject, facts, waking, stage */ })]
+        vec![Signal::Event(Event {
+            id: Some("the source's id for it".into()),
+            waking: true,
+            ..Event::new("github", "kind", "subject", now)
+        })]
     }
 }
 ```
@@ -76,11 +80,16 @@ each event to every actor whose claim covers its subject, and events from
 every source share that actor's batch window, cap and loop guard and arrive
 in one message.
 
-Two details that keep sources simple:
+Three details that keep sources simple:
 
 - **Staged outcomes.** A source may report the same outcome twice (a webhook
   and a poll both see a merge). It marks the event with a `stage`; a claim
   hears a staged event only if the stage is higher than the last it heard.
+- **Ids.** An event may carry the id the source gives the occurrence. The hub
+  tells a repeated `(source, id)` on a subject once, to no observer and no
+  claim; no id, no dedupe. The hub remembers the newest 4096 in memory only. A
+  claim made after the first report does not hear a repeat, so a source that
+  re-reports a standing state for late claimers leaves the id empty.
 - **Claims about another subject.** An actor that follows a pull request
   because its job opened it claims the pull request *about* the job, and the
   merge is told as a change of the job, in the job's element.

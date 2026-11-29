@@ -8,7 +8,9 @@
 //! outcomes and turns each into an event on the pull request's subject. It
 //! keeps no state: outcomes are staged (`closed` is 1, `merged` is 2), so the
 //! hub tells each claim an outcome once however often it is reported, and
-//! never says `closed` after `merged`.
+//! never says `closed` after `merged`. When the feed knows when the pull
+//! request closed, the outcome also carries an id from that time
+//! ([`outcome_id`]), so any repeat is told once, staged or not.
 
 use jonesy_core::{Event, Facts, Signal, Source};
 
@@ -134,6 +136,18 @@ pub struct PullOutcome<'a> {
     pub subject: &'a str,
     /// Merged (`true`) or closed without merging (`false`).
     pub merged: bool,
+    /// When GitHub says the pull request closed, as it writes it
+    /// (`2026-01-26T19:01:12Z`); every feed (webhook, poll, API) sees the same
+    /// value, so it names the outcome whichever feed reports it.
+    pub closed_at: Option<&'a str>,
+}
+
+/// The [`Event::id`] of a pull request outcome: unique with source `github`
+/// across all repositories, because the subject is in it. Any feed reporting
+/// the same outcome in GitHub vocabulary can give it the same id.
+pub fn outcome_id(subject: &str, merged: bool, closed_at: &str) -> String {
+    let state = if merged { "merged" } else { "closed" };
+    format!("{subject}#{state}@{closed_at}")
 }
 
 /// The pull request source.
@@ -157,6 +171,9 @@ impl Source for Pulls {
         facts.insert("state".to_owned(), state.into());
         vec![Signal::Event(Event {
             source: SOURCE.to_owned(),
+            id: outcome
+                .closed_at
+                .map(|at| outcome_id(outcome.subject, outcome.merged, at)),
             kind: kind.to_owned(),
             subject: outcome.subject.to_owned(),
             time_ms: now,
@@ -226,6 +243,7 @@ mod tests {
             PullOutcome {
                 subject: &subject,
                 merged: true,
+                closed_at: None,
             },
             7,
         );
@@ -241,6 +259,7 @@ mod tests {
             PullOutcome {
                 subject: &subject,
                 merged: false,
+                closed_at: None,
             },
             8,
         );
@@ -250,5 +269,47 @@ mod tests {
         assert_eq!(e.kind, PULL_CLOSED);
         assert!(!e.waking);
         assert!(e.stage < Some(STAGE_MERGED));
+    }
+
+    #[test]
+    fn an_outcome_with_its_closing_time_carries_the_id_any_feed_would_give_it() {
+        let subject = pull_subject("acme", "repo", 9);
+        let at = "2026-01-26T19:01:12Z";
+        let id_of = |subject: &str, merged: bool| {
+            let signals = Pulls.ingest(
+                PullOutcome {
+                    subject,
+                    merged,
+                    closed_at: Some(at),
+                },
+                1,
+            );
+            let [Signal::Event(e)] = signals.as_slice() else {
+                panic!("one event");
+            };
+            e.id.clone()
+        };
+        let merged = id_of(&subject, true);
+        assert_eq!(merged, Some(outcome_id(&subject, true, at)));
+        assert_eq!(merged, id_of(&subject, true));
+        assert_ne!(merged, id_of(&subject, false));
+        assert_ne!(merged, id_of(&pull_subject("acme", "repo", 10), true));
+    }
+
+    #[test]
+    fn an_outcome_without_its_closing_time_has_no_id() {
+        let subject = pull_subject("acme", "repo", 9);
+        let signals = Pulls.ingest(
+            PullOutcome {
+                subject: &subject,
+                merged: true,
+                closed_at: None,
+            },
+            1,
+        );
+        let [Signal::Event(e)] = signals.as_slice() else {
+            panic!("one event");
+        };
+        assert_eq!(e.id, None);
     }
 }

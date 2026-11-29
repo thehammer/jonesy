@@ -105,6 +105,7 @@ impl Rig {
     fn event(&mut self, subject: &str, kind: &str) {
         let event = Event {
             source: "test".into(),
+            id: None,
             kind: kind.into(),
             subject: subject.into(),
             time_ms: self.now,
