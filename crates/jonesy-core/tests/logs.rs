@@ -115,8 +115,14 @@ impl Rig {
     /// One more entry of `subject`'s log, saying `text`; then a look at the
     /// timers at the same instant, as a host does for a lane with no window.
     fn output(&mut self, subject: &str, text: &str) {
+        self.output_as(subject, text, None);
+    }
+
+    /// Like [`Rig::output`], with the id the source gives the entry.
+    fn output_as(&mut self, subject: &str, text: &str, id: Option<&str>) {
         let event = Event {
             source: "terminal".into(),
+            id: id.map(str::to_owned),
             kind: "output".into(),
             subject: subject.into(),
             time_ms: self.now,
@@ -233,6 +239,7 @@ fn a_subject_that_is_not_a_log_still_keeps_only_its_newest_event() {
     for text in ["old", "new"] {
         let event = Event {
             source: "terminal".into(),
+            id: None,
             kind: "resized".into(),
             subject: T2.into(),
             time_ms: r.now,
@@ -425,4 +432,31 @@ fn taking_back_a_subject_that_was_already_told_or_never_heard_of_does_nothing() 
     assert_eq!(r.withdrawals(), 0);
     assert_eq!(r.sent().len(), 1);
     assert_eq!(r.host.0[T1], Status::Told);
+}
+
+#[test]
+fn an_entry_reported_again_with_the_same_id_is_not_appended_twice() {
+    let mut r = Rig::new();
+    r.output(T1, "zero");
+    r.event_turn_starts();
+    r.output_as(T1, "a", Some("x"));
+    r.output_as(T1, "b", Some("y"));
+    r.output_as(T1, "a", Some("x"));
+    r.turn(None, Turn::Completed);
+    let fresh = r.sent()[1].1.to_owned();
+    in_order(&fresh, &[">a<", ">b<"]);
+    assert_eq!(fresh.matches(">a<").count(), 1, "{fresh}");
+    assert_eq!(fresh.matches("<entry ").count(), 2, "{fresh}");
+}
+
+#[test]
+fn entries_without_an_id_are_each_kept_even_when_alike() {
+    let mut r = Rig::new();
+    r.output(T1, "zero");
+    r.event_turn_starts();
+    r.output(T1, "same");
+    r.output(T1, "same");
+    r.turn(None, Turn::Completed);
+    let fresh = r.sent()[1].1.to_owned();
+    assert_eq!(fresh.matches(">same<").count(), 2, "{fresh}");
 }

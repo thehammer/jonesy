@@ -16,6 +16,10 @@
 //! older one waiting is replaced. Some subjects are a log (the output of a
 //! process, the activity of a page): every event is one more [`Entry`], and
 //! what waits keeps them all, in order ([`Event::append`]).
+//!
+//! An event may carry an `id` the source gives the occurrence; the same
+//! `(source, id)` reported again on a subject is told once (see
+//! [`crate::hub`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +54,12 @@ pub struct Content {
 pub struct Event {
     /// The source that reports it (`github`, a job runner's name, ...).
     pub source: String,
+    /// What the source calls this occurrence, unique together with `source`
+    /// (a webhook delivery's id, an object's own id). The same occurrence
+    /// reported twice carries the same id and is told once. `None`: the
+    /// source has no such id, and the event is never taken for a repeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// What happened, in the source's vocabulary (`pull_request.merged`).
     pub kind: String,
     /// The thing it happened to, as a URI (`github://owner/repo/pull/12`).
@@ -76,6 +86,30 @@ pub struct Event {
     /// already waits for an actor instead of replacing it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub append: bool,
+}
+
+impl Event {
+    /// An event with every optional part empty: no id, no facts, no content,
+    /// not waking, no stage, not a log entry.
+    pub fn new(
+        source: impl Into<String>,
+        kind: impl Into<String>,
+        subject: impl Into<String>,
+        time_ms: i64,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            id: None,
+            kind: kind.into(),
+            subject: subject.into(),
+            time_ms,
+            facts: Facts::new(),
+            content: None,
+            waking: false,
+            stage: None,
+            append: false,
+        }
+    }
 }
 
 /// One entry of a subject that is a log.
