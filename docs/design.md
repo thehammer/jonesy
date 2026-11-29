@@ -248,7 +248,7 @@ decides when it is handed to the actor's session.
 | The session is | The engine |
 | --- | --- |
 | idle | wakes it with one message when the batch window closes |
-| busy | queues one message behind the turn; later news replaces it with a merged one |
+| busy | queues one message behind the turn; later news replaces it with a merged one that holds what waits and the new items, never what was already written |
 | in a turn an event began | waits for that turn to end |
 | not running | holds until its next turn starts; never starts a session to deliver |
 
@@ -269,7 +269,9 @@ The rules, each a test in `crates/jonesy-core/tests/delivery.rs`:
 - **Expiry.** What has been held for 24 hours is dropped and audited.
 - **Exactly once.** What was told is recorded per subject, so a restart never
   announces a state twice, and a message that was queued but not written when
-  the process stopped is delivered once afterwards.
+  the process stopped is delivered once afterwards. A message the session has
+  taken is never handed to it again unless the engine has positive reason to
+  believe it was lost (see below).
 - **Closed actors** get nothing; their subjects are recorded as not sent.
 - **Audit** events carry ids, enums and counts only, never titles or text.
 
@@ -278,6 +280,41 @@ passed in. Every method takes `now` and returns effects (`Deliver`,
 `Withdraw`) for the host to run after releasing its lock. The host supplies
 two traits: `Item` (what one message says about one subject) and `Host` (the
 per-subject record and the message text).
+
+### What waits, and what was written
+
+The session tells the engine that a message was taken only when that message's
+own event turn starts. Between the session writing a queued message to its
+agent and that turn starting (the echo is pending) the engine still holds the
+message's items as untold. A hand-over in that gap must not offer them again.
+
+Only the newest generation handed over can be waiting in the session's queue,
+and each outcome settles that: `Woke` means nothing waits; `Queued` means
+nothing of the lane waited before, so every earlier untold generation was
+written or lost; `Replaced` means the waiting message now holds exactly the
+merged text. So for generation `g` the candidate is `g - 1`: the merged text
+is its untold items plus the fresh ones, and nothing older. If the outcome of
+`g - 1` is not applied yet, nothing is known to wait and the merged text is the
+fresh one. In-flight entries are never merged on hand-over, so one subject can
+have two (one written and unechoed, one waiting); `Replaced` folds into the new
+generation only what its merged text carried.
+
+When the session answers against the engine's belief the result still
+converges without a duplicate:
+
+- The engine believed `g - 1` waited and the session says `Queued`: the merged
+  text was not used. The entries of `g - 1` stay as they are, and its own turn
+  start tells them (or `g`'s turn start finds them lost).
+- The engine believed nothing waited and the session says `Replaced`: nothing
+  is folded. What the overwritten message held stays untold under older
+  generations and is sent again once when `g`'s event turn starts, which is
+  positive evidence of loss.
+
+`retract` takes back only the newest message; older entries of the subject are
+dropped, but an older message's other items are not sent again. The remaining
+case: if the newest message was already written when `retract` (or switching an
+actor off) runs, the withdrawal finds nothing and its other items are told a
+second time, because the engine has no outcome for `Withdraw`.
 
 The windows and caps are a `Policy` per lane, with the numbers above as the
 default. Per-actor policy, quiet hours and "do not tell an actor what it is

@@ -13,6 +13,7 @@ const A: &str = "actor-a";
 const LOG: &str = "log";
 const T1: &str = "terminal://t1";
 const T2: &str = "terminal://t2";
+const T3: &str = "terminal://t3";
 
 /// A followed surface's lane: no window, no cap, no loop guard.
 fn surface() -> Policy {
@@ -67,6 +68,10 @@ struct Rig {
     now: i64,
     did: Vec<Did>,
     session: Session,
+    /// The message in the session's queue.
+    waiting: Option<String>,
+    /// What the session wrote to its agent, in order.
+    written: Vec<String>,
 }
 
 impl Rig {
@@ -79,6 +84,8 @@ impl Rig {
             now: 0,
             did: Vec::new(),
             session: Session::Idle,
+            waiting: None,
+            written: Vec::new(),
         };
         r.hub.apply(
             &mut r.host,
@@ -91,18 +98,34 @@ impl Rig {
     fn run(&mut self, effects: Vec<LaneEffect>) {
         for LaneEffect { lane, effect } in effects {
             match effect {
-                Effect::Withdraw { .. } => self.did.push(Did::Withdrew),
+                Effect::Withdraw { .. } => {
+                    self.waiting = None;
+                    self.did.push(Did::Withdrew);
+                }
                 Effect::Deliver {
                     actor,
                     gen,
                     merged,
                     fresh,
                 } => {
-                    self.did.push(Did::Sent { gen, merged, fresh });
+                    self.did.push(Did::Sent {
+                        gen,
+                        merged: merged.clone(),
+                        fresh: fresh.clone(),
+                    });
                     let outcome = match self.session {
-                        Session::Idle => Some(Outcome::Woke),
-                        Session::Busy => Some(Outcome::Queued),
-                        Session::Waiting => Some(Outcome::Replaced),
+                        Session::Idle => {
+                            self.written.push(fresh.clone());
+                            Some(Outcome::Woke)
+                        }
+                        Session::Busy => {
+                            self.waiting = Some(fresh.clone());
+                            Some(Outcome::Queued)
+                        }
+                        Session::Waiting => {
+                            self.waiting = Some(merged.clone());
+                            Some(Outcome::Replaced)
+                        }
                         Session::Down => None,
                     };
                     self.hub
@@ -120,6 +143,22 @@ impl Rig {
 
     /// Like [`Rig::output`], with the id the source gives the entry.
     fn output_as(&mut self, subject: &str, text: &str, id: Option<&str>) {
+        self.publish_as(subject, text, id);
+        self.look_at_the_timers();
+    }
+
+    /// One more entry of `subject`'s log, without looking at the timers: it
+    /// joins whatever is handed over next.
+    fn publish(&mut self, subject: &str, text: &str) {
+        self.publish_as(subject, text, None);
+    }
+
+    fn look_at_the_timers(&mut self) {
+        let effects = self.hub.tick(&mut self.host, self.now);
+        self.run(effects);
+    }
+
+    fn publish_as(&mut self, subject: &str, text: &str, id: Option<&str>) {
         let event = Event {
             source: "terminal".into(),
             id: id.map(str::to_owned),
@@ -137,8 +176,6 @@ impl Rig {
             append: true,
         };
         self.hub.publish(&mut self.host, &event, self.now);
-        let effects = self.hub.tick(&mut self.host, self.now);
-        self.run(effects);
     }
 
     fn turn(&mut self, began_by: Option<&str>, turn: Turn) {
@@ -156,6 +193,31 @@ impl Rig {
                 author: Author::Event { gen },
             },
         );
+    }
+
+    /// The turn for message `gen` starts (its echo reaches the engine).
+    fn event_turn_starts_for(&mut self, gen: u64) {
+        self.turn(
+            Some(LOG),
+            Turn::Started {
+                author: Author::Event { gen },
+            },
+        );
+    }
+
+    /// The session writes the waiting message to its agent, whose turn for it
+    /// has not started yet. Returns its generation.
+    fn session_writes(&mut self) -> u64 {
+        let text = self.waiting.take().expect("a message waits");
+        self.written.push(text);
+        self.did
+            .iter()
+            .rev()
+            .find_map(|d| match d {
+                Did::Sent { gen, .. } => Some(*gen),
+                Did::Withdrew => None,
+            })
+            .expect("something was sent")
     }
 
     fn retract(&mut self, subject: &str) {
@@ -459,4 +521,116 @@ fn entries_without_an_id_are_each_kept_even_when_alike() {
     r.turn(None, Turn::Completed);
     let fresh = r.sent()[1].1.to_owned();
     assert_eq!(fresh.matches(">same<").count(), 2, "{fresh}");
+}
+
+// ── what waits, and what was written ─────────────────────────────────────────
+
+#[test]
+fn entries_written_but_not_yet_echoed_are_never_offered_again_in_a_replacement() {
+    let mut r = Rig::new();
+    r.session = Session::Busy;
+    r.output(T1, "one");
+    let g1 = r.session_writes();
+    r.output(T1, "two");
+    r.session = Session::Waiting;
+    r.output(T1, "three");
+
+    let sent = r.sent();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[1].1.contains(">two<") && !sent[1].1.contains(">one<"));
+    in_order(sent[2].0, &[">two<", ">three<"]);
+    assert!(!sent[2].0.contains(">one<"), "{}", sent[2].0);
+    let g3 = r.last_gen();
+
+    r.event_turn_starts_for(g1);
+    assert_eq!(r.host.0[T1], Status::Told);
+    r.turn(None, Turn::Completed);
+    r.session_writes();
+    r.event_turn_starts_for(g3);
+    r.turn(None, Turn::Completed);
+    let everything = r.written.join("\n");
+    in_order(&everything, &[">one<", ">two<", ">three<"]);
+    assert_eq!(everything.matches("<entry ").count(), 3, "{everything}");
+    assert_eq!(r.sent().len(), 3, "nothing is sent again");
+}
+
+/// `T1` and `T2` in a message the session wrote and has not echoed; `T2` and
+/// `T3` in the one that waits behind it.
+fn a_written_message_and_a_waiting_one() -> Rig {
+    let mut r = Rig::new();
+    r.session = Session::Busy;
+    r.publish(T1, "a");
+    r.publish(T2, "b");
+    r.look_at_the_timers();
+    r.session_writes();
+    r.publish(T2, "c");
+    r.publish(T3, "d");
+    r.look_at_the_timers();
+    assert_eq!(r.sent().len(), 2);
+    r
+}
+
+#[test]
+fn taking_back_a_subject_in_the_gap_withdraws_only_the_waiting_message() {
+    // A subject only in the written message: the waiting one is untouched.
+    let mut r = a_written_message_and_a_waiting_one();
+    r.retract(T1);
+    assert_eq!(r.withdrawals(), 0);
+    assert_eq!(r.sent().len(), 2, "nothing is sent");
+    assert_eq!(r.host.0[T1], Status::Dropped);
+    r.event_turn_starts_for(1);
+    r.turn(None, Turn::Completed);
+    r.session_writes();
+    r.event_turn_starts_for(2);
+    assert_eq!(r.host.0[T2], Status::Told);
+    assert_eq!(r.host.0[T3], Status::Told);
+    assert_eq!(r.sent().len(), 2);
+
+    // A subject in the waiting one too: that message is taken back and its
+    // other items sent again, and the written message's items are not.
+    let mut r = a_written_message_and_a_waiting_one();
+    r.retract(T2);
+    assert_eq!(r.withdrawals(), 1);
+    assert_eq!(r.sent().len(), 3);
+    let (merged, fresh) = *r.sent().last().unwrap();
+    assert_eq!(merged, fresh);
+    assert!(fresh.contains(">d<"), "{fresh}");
+    assert!(!fresh.contains(">a<") && !fresh.contains(">b<") && !fresh.contains(">c<"));
+    assert_eq!(r.host.0[T2], Status::Dropped);
+    r.event_turn_starts_for(1);
+    assert_eq!(r.host.0[T1], Status::Told, "its own message tells it");
+    r.turn(None, Turn::Completed);
+    r.session_writes();
+    r.event_turn_starts_for(3);
+    r.turn(None, Turn::Completed);
+    assert_eq!(r.sent().len(), 3, "nothing else is sent");
+}
+
+#[test]
+fn a_log_with_a_written_and_a_waiting_message_comes_back_in_order_when_the_session_exits() {
+    let mut r = Rig::new();
+    r.session = Session::Busy;
+    r.output(T1, "one");
+    r.session_writes();
+    r.output(T1, "two");
+    r.turn(None, Turn::Exited);
+    assert_eq!(r.host.0[T1], Status::Held);
+
+    r.session = Session::Busy;
+    r.turn(
+        None,
+        Turn::Started {
+            author: Author::User,
+        },
+    );
+    let (merged, fresh) = *r.sent().last().unwrap();
+    assert_eq!(merged, fresh);
+    in_order(fresh, &[">one<", ">two<"]);
+    assert_eq!(fresh.matches("<jonesy-event ").count(), 1, "one element");
+    assert_eq!(fresh.matches("<entry ").count(), 2, "each entry once");
+    let g = r.session_writes();
+    r.event_turn_starts_for(g);
+    r.turn(None, Turn::Completed);
+    assert_eq!(r.sent().len(), 3);
+    assert_eq!(r.host.0[T1], Status::Told);
 }
