@@ -164,6 +164,7 @@ impl Source for Pulls {
             content: None,
             waking: outcome.merged,
             stage: Some(stage),
+            append: false,
         })]
     }
 }

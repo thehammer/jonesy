@@ -56,7 +56,8 @@ flowchart TB
 | Per-actor policy and quiet hours | Designed; policy is per lane today |
 | Observers, source gaps, the GitHub vocabulary | Built |
 | Lanes, and a `Policy` per lane (window, hourly budget, loop guard) | Built (`jonesy-core::hub`, `delivery::Policy`) |
-| Followed surfaces: digesters, expectations, append-shaped items | Designed |
+| Subjects that are a log (`Event::append`, `Entry`), taking back what waits for one subject (`Hub::retract`) | Built |
+| Followed surfaces: digesters, expectations | Designed |
 | Sender gating, data classes | Designed |
 | A standalone daemon and CLI | Designed |
 
@@ -348,9 +349,19 @@ Lanes share what is true of the actor whatever the lane. A turn that one
 lane's message began is somebody else's turn to the others (it releases what
 they held for the next turn). An actor that is closed is closed everywhere.
 
-Built. Still to come for followed surfaces: an item shape that appends (a log)
-instead of replacing, and delivery at once instead of at the next look at the
-timers.
+Built, with what a followed surface needs from a lane:
+
+- **A subject can be a log.** An event marked `append` is one more `Entry` of
+  its subject. What waits for an actor keeps every entry, in order (the newest
+  200; older ones are counted), where any other subject keeps only its newest
+  event. An entry that reaches the agent is not told again; one handed to a
+  session that turned out to be gone comes back ahead of what arrived since.
+- **No window means now.** A lane whose window is zero delivers when its timers
+  are next looked at, and a host looks at once after it publishes
+  (`Hub::tick`), so nothing waits for a clock.
+- **Following can stop.** `Hub::retract` forgets what waits for an actor about
+  one subject. If a message still unwritten in the session carried it, that
+  message is taken back and whatever else it carried is sent again without it.
 
 ### Driving and navigating
 

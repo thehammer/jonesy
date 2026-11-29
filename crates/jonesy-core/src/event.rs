@@ -11,6 +11,11 @@
 //!
 //! An [`EventItem`] is what waits for an actor: one per subject, gathering
 //! the kinds of event that arrived for it, with the newest facts.
+//!
+//! Most subjects have a state, and the newest event says what it is: an
+//! older one waiting is replaced. Some subjects are a log (the output of a
+//! process, the activity of a page): every event is one more [`Entry`], and
+//! what waits keeps them all, in order ([`Event::append`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +72,42 @@ pub struct Event {
     /// `closed` after `merged` says nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<u8>,
+    /// The subject is a log and this is its next entry: it is added to what
+    /// already waits for an actor instead of replacing it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append: bool,
+}
+
+/// One entry of a subject that is a log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    /// What happened, in the source's vocabulary.
+    pub kind: String,
+    pub time_ms: i64,
+    #[serde(default)]
+    pub facts: Facts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Content>,
+}
+
+impl Entry {
+    /// The entry `event` is.
+    pub fn of(event: &Event) -> Self {
+        Self {
+            kind: event.kind.clone(),
+            time_ms: event.time_ms,
+            facts: event.facts.clone(),
+            content: event.content.clone(),
+        }
+    }
+}
+
+/// The most entries one item keeps: the newest. Older ones are counted
+/// ([`EventItem::entries_omitted`]).
+pub const MAX_ENTRIES: usize = 200;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// What waits for an actor about one subject.
@@ -80,6 +121,38 @@ pub struct EventItem {
     pub facts: Facts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Content>,
+    /// For a subject that is a log: its entries not yet told, oldest first
+    /// (at most [`MAX_ENTRIES`]). Empty for every other subject.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<Entry>,
+    /// Entries left out because more than [`MAX_ENTRIES`] waited.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub entries_omitted: u32,
+}
+
+impl EventItem {
+    /// An item about `subject` with nothing gathered yet.
+    pub fn new(subject: impl Into<String>) -> Self {
+        Self {
+            subject: subject.into(),
+            states: Vec::new(),
+            facts: Facts::new(),
+            content: None,
+            entries: Vec::new(),
+            entries_omitted: 0,
+        }
+    }
+
+    /// Keep the newest [`MAX_ENTRIES`] entries, counting the rest.
+    fn cap_entries(&mut self) {
+        let over = self.entries.len().saturating_sub(MAX_ENTRIES);
+        if over > 0 {
+            self.entries.drain(..over);
+            self.entries_omitted = self
+                .entries_omitted
+                .saturating_add(u32::try_from(over).unwrap_or(u32::MAX));
+        }
+    }
 }
 
 impl Item for EventItem {
@@ -100,6 +173,20 @@ impl Item for EventItem {
     fn refresh(&mut self, newer: Self) {
         self.facts = newer.facts;
         self.content = newer.content;
+        self.entries.extend(newer.entries);
+        self.entries_omitted = self.entries_omitted.saturating_add(newer.entries_omitted);
+        self.cap_entries();
+    }
+
+    fn appends(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    fn keep_older(&mut self, older: Self) {
+        let newer = std::mem::replace(&mut self.entries, older.entries);
+        self.entries.extend(newer);
+        self.entries_omitted = self.entries_omitted.saturating_add(older.entries_omitted);
+        self.cap_entries();
     }
 }
 
@@ -165,8 +252,38 @@ pub fn escape(v: &str) -> String {
     out
 }
 
+fn push_content(out: &mut String, content: &Content) {
+    let trust = match content.trust {
+        Trust::Untrusted => "untrusted",
+        Trust::Known => "known",
+        Trust::Trusted => "trusted",
+    };
+    out.push_str(&format!("<content trust=\"{trust}\""));
+    if let Some(author) = &content.author {
+        out.push_str(&format!(
+            " author=\"{}\"",
+            escape(&one_line(author, ATTR_MAX_CHARS))
+        ));
+    }
+    out.push_str(&format!(
+        ">{}</content>",
+        escape(&one_line(&content.text, CONTENT_MAX_CHARS))
+    ));
+}
+
+/// Facts as JSON on one line; `<`, `>` and `&` written as escapes, so no fact
+/// can close an element.
+fn facts_json(facts: &Facts) -> String {
+    serde_json::Value::Object(facts.clone())
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
 /// One element: the subject, its newest state, the states before it, the
-/// facts as JSON and the content, fenced.
+/// facts as JSON and the content, fenced. A log's entries follow, oldest
+/// first, each with its own kind, facts and content.
 pub fn render_element(item: &EventItem) -> String {
     let state = item.states.last().map(String::as_str).unwrap_or("unknown");
     let mut out = format!(
@@ -188,32 +305,32 @@ pub fn render_element(item: &EventItem) -> String {
     }
     out.push('>');
     if !item.facts.is_empty() {
-        // JSON on one line; `<`, `>` and `&` written as escapes, so no fact can
-        // close the element.
-        let json = serde_json::Value::Object(item.facts.clone())
-            .to_string()
-            .replace('<', "\\u003c")
-            .replace('>', "\\u003e")
-            .replace('&', "\\u0026");
-        out.push_str(&format!("\n<facts>{json}</facts>"));
+        out.push_str(&format!("\n<facts>{}</facts>", facts_json(&item.facts)));
     }
-    if let Some(content) = &item.content {
-        let trust = match content.trust {
-            Trust::Untrusted => "untrusted",
-            Trust::Known => "known",
-            Trust::Trusted => "trusted",
-        };
-        out.push_str(&format!("\n<content trust=\"{trust}\""));
-        if let Some(author) = &content.author {
-            out.push_str(&format!(
-                " author=\"{}\"",
-                escape(&one_line(author, ATTR_MAX_CHARS))
-            ));
+    if item.entries.is_empty() {
+        if let Some(content) = &item.content {
+            out.push('\n');
+            push_content(&mut out, content);
         }
+    }
+    if item.entries_omitted > 0 {
         out.push_str(&format!(
-            ">{}</content>",
-            escape(&one_line(&content.text, CONTENT_MAX_CHARS))
+            "\n[… {} earlier entries left out …]",
+            item.entries_omitted
         ));
+    }
+    for entry in &item.entries {
+        out.push_str(&format!(
+            "\n<entry kind=\"{}\">",
+            escape(&one_line(&entry.kind, ATTR_MAX_CHARS))
+        ));
+        if !entry.facts.is_empty() {
+            out.push_str(&format!("<facts>{}</facts>", facts_json(&entry.facts)));
+        }
+        if let Some(content) = &entry.content {
+            push_content(&mut out, content);
+        }
+        out.push_str("</entry>");
     }
     out.push_str("\n</jonesy-event>");
     out

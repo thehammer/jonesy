@@ -112,6 +112,7 @@ impl Rig {
             content: None,
             waking: true,
             stage: None,
+            append: false,
         };
         self.hub.publish(&mut self.host, &event, self.now);
     }

@@ -7,6 +7,8 @@
 //!   first, whichever is first.
 //! * Changes are kept latest per subject: a subject's item gathers its states
 //!   oldest first, consecutive repeats collapsed.
+//! * An item may instead be a log ([`Item::appends`]): each addition is kept,
+//!   in order, and a repeat of the same state is still a change.
 //! * A quiet change with no window open is kept (the newest
 //!   [`MAX_RIDE_ALONG`] subjects) and rides along in the next delivery.
 //! * Items handed to the session but not yet written are "in flight", tagged
@@ -37,8 +39,19 @@ pub trait Item: Clone {
     fn states(&self) -> &[Self::State];
     fn states_mut(&mut self) -> &mut Vec<Self::State>;
     /// Take everything but the states from `newer`, a later snapshot of the
-    /// same subject.
+    /// same subject. An item that is a log adds `newer`'s entries after its
+    /// own instead of replacing them.
     fn refresh(&mut self, newer: Self);
+    /// This snapshot adds to what waits for its subject (one more entry of a
+    /// log) instead of replacing it. It is then a change even when its state
+    /// repeats the subject's newest one.
+    fn appends(&self) -> bool {
+        false
+    }
+    /// `older` was handed over before this item and comes back unwritten:
+    /// keep what it alone holds. A log puts `older`'s entries before its own;
+    /// an item that is replaced whole has nothing to keep.
+    fn keep_older(&mut self, _older: Self) {}
 }
 
 /// Why a delivery that is due waits. The order is precedence: a stronger hold
@@ -303,13 +316,14 @@ impl<I: Item> Bucket<I> {
         {
             Some(p) => {
                 let repeat = p.item.states().last() == Some(&state);
+                let appends = snapshot.appends();
                 if !repeat {
                     p.item.states_mut().push(state);
                 }
                 p.item.refresh(snapshot);
                 p.due |= due;
                 p.updated_ms = now;
-                !repeat
+                !repeat || appends
             }
             None => {
                 let mut item = snapshot;
@@ -379,6 +393,7 @@ impl<I: Item> Bucket<I> {
                     append_states(&mut states, p.item.states());
                     *p.item.states_mut() = states;
                     p.due |= back.due;
+                    p.item.keep_older(back.item);
                 }
                 None => self.items.insert(0, back),
             }

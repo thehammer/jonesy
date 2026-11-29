@@ -16,6 +16,7 @@ crates/jonesy-core/     The core. Pure: no I/O, threads or wall clock.
   tests/delivery.rs     Every delivery rule as a test, through the public API
   tests/hub.rs          Sources, claims, observers and the message, with two toy sources
   tests/lanes.rs        One actor, several lanes, each on its own terms
+  tests/logs.rs         Subjects that are a log; taking back what waits for one
 crates/jonesy-github/   Source: pull request outcomes as events. Stateless.
 ```
 
@@ -33,7 +34,7 @@ crates/jonesy-github/   Source: pull request outcomes as events. Stateless.
   read back from disk by hosts. Changes are additive, with `#[serde(default)]`;
   `what_is_kept_has_a_stable_shape` pins the shape.
 - **Behaviour changes come with a test** in `tests/delivery.rs`,
-  `tests/hub.rs` or `tests/lanes.rs`, named as a sentence stating the rule.
+  `tests/hub.rs`, `tests/lanes.rs` or `tests/logs.rs`, named as a sentence stating the rule.
 - **A source never names who hears an event.** It reports events and claims;
   the hub routes. It does its own change detection and keeps its own state.
 - **Facts and content stay apart.** Routing and policy read `facts` only.
