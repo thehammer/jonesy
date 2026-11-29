@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 
 use crate::claims::{Claim, Claims};
 use crate::delivery::{ActorRecord, Author, Delivery, Effect, Host, Outcome, Policy, Turn};
-use crate::event::{Event, EventItem};
+use crate::event::{Entry, Event, EventItem};
 
 /// One thing a source reports.
 #[derive(Debug, Clone, PartialEq)]
@@ -310,6 +310,29 @@ impl Hub {
         }
     }
 
+    /// Take back what waits for `actor` about `subject`, in the lane the
+    /// subject is delivered in (see [`Delivery::retract`]).
+    pub fn retract<H: Host<EventItem>>(
+        &mut self,
+        host: &mut H,
+        actor: &str,
+        subject: &str,
+        now: i64,
+    ) -> Vec<LaneEffect> {
+        let lane = self.lane_of(subject).to_owned();
+        let Some(delivery) = self.lane_mut(&lane) else {
+            return Vec::new();
+        };
+        delivery
+            .retract(host, actor, subject, now)
+            .into_iter()
+            .map(|effect| LaneEffect {
+                lane: lane.clone(),
+                effect,
+            })
+            .collect()
+    }
+
     /// Look at every lane's timers.
     pub fn tick<H: Host<EventItem>>(&mut self, host: &mut H, now: i64) -> Vec<LaneEffect> {
         let mut out = Vec::new();
@@ -413,16 +436,19 @@ impl Hub {
         for claim in &to {
             let item = match &claim.about {
                 Some(about) => EventItem {
-                    subject: about.subject.clone(),
-                    states: Vec::new(),
                     facts: about.facts.clone(),
-                    content: None,
+                    ..EventItem::new(about.subject.clone())
                 },
                 None => EventItem {
-                    subject: event.subject.clone(),
-                    states: Vec::new(),
                     facts: event.facts.clone(),
                     content: event.content.clone(),
+                    // One more entry of a log, kept beside what already waits.
+                    entries: if event.append {
+                        vec![Entry::of(event)]
+                    } else {
+                        Vec::new()
+                    },
+                    ..EventItem::new(event.subject.clone())
                 },
             };
             let subject = item.subject.clone();

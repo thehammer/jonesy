@@ -1196,6 +1196,67 @@ impl<I: Item> Delivery<I> {
         }
     }
 
+    /// Take back what waits for `actor` about `subject`: the subject is no
+    /// longer the actor's to hear about (it stopped following it). What waits
+    /// is forgotten. If a message handed to the session and not yet written
+    /// carried it, that message is taken back ([`Effect::Withdraw`]) and
+    /// whatever else it carried is delivered again without it.
+    ///
+    /// Turn events reach the engine after the fact, so that message may
+    /// already be written when this is called. The withdrawal then finds
+    /// nothing, and what else the message carried is told a second time.
+    pub fn retract<H: Host<I>>(
+        &mut self,
+        host: &mut H,
+        actor: &str,
+        subject: &str,
+        now: i64,
+    ) -> Vec<Effect> {
+        let Some(record) = self.actors.get_mut(actor) else {
+            return Vec::new();
+        };
+        let bucket = &mut record.bucket;
+        let (waiting, kept): (Vec<Pending<I>>, Vec<Pending<I>>) = std::mem::take(&mut bucket.items)
+            .into_iter()
+            .partition(|p| p.item.subject() == subject);
+        bucket.items = kept;
+        let flying = bucket.drain_inflight(|f| !f.told && f.item.subject() == subject);
+        let was_in_flight = !flying.is_empty();
+        let mut gone: Vec<I> = waiting.into_iter().map(|p| p.item).collect();
+        gone.extend(flying.into_iter().map(|f| f.item));
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        if was_in_flight {
+            // Whatever else that message carried waits again.
+            bucket.take_back(|f| !f.told);
+        }
+        if !bucket.has_due() && bucket.window.is_none() {
+            bucket.hold = None;
+        }
+        for item in &gone {
+            self.record(
+                host,
+                item.subject(),
+                Status::Dropped,
+                None,
+                item.states(),
+                false,
+                true,
+                now,
+            );
+        }
+        self.touch();
+        let mut effects = Vec::new();
+        if was_in_flight {
+            effects.push(Effect::Withdraw {
+                actor: actor.to_owned(),
+            });
+            effects.extend(self.attempt(host, actor, Trigger::Window, now));
+        }
+        effects
+    }
+
     /// Look at the timers: windows that closed, cap holds whose hour rolled,
     /// holds older than [`batch::HOLD_MAX_MS`].
     pub fn tick<H: Host<I>>(&mut self, host: &mut H, now: i64) -> Vec<Effect> {
