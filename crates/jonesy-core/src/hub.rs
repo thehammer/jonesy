@@ -38,7 +38,8 @@
 //! when it is reported again with the same id. A source that re-reports a
 //! standing state so that late claimers hear it should leave `id` as `None`
 //! for those reports, or give each its own id. An event without an id is never
-//! a repeat.
+//! a repeat. A host that routes an event itself asks [`Hub::first_report`]
+//! first.
 //!
 //! The memory holds at most [`MAX_SEEN_IDS`] keys and forgets the oldest
 //! first. It has no clock, and like claims it lives in process only: after a
@@ -461,8 +462,16 @@ impl Hub {
         self.route(host, event, now)
     }
 
-    /// `true` unless `event` repeats one already given. Remembers its key.
-    fn first_report(&mut self, event: &Event) -> bool {
+    /// Is this the first report of `event`? An event with an `id` is remembered
+    /// by `(subject, source, id)` (see Repeats in the module doc); a second
+    /// report with the same key returns `false`. An event without an id is
+    /// always a first report and nothing is remembered. For a host that shows
+    /// an event to its own observers and routes it itself. `apply`, `ingest`
+    /// and `publish` already do this: calling this and then `publish` (or
+    /// `apply`) for the same event makes that call treat it as a repeat
+    /// (`publish` returns 0, `apply` shows and routes nothing). Call one or
+    /// the other, never both, for an event with an id.
+    pub fn first_report(&mut self, event: &Event) -> bool {
         let Some(id) = &event.id else {
             return true;
         };
