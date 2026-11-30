@@ -128,6 +128,8 @@ or give each its own id. `None` means never deduplicated. Like claims, the
 memory is lost on restart, and a redelivery after one is told again; the
 durable log is where it would live. `id` and `stage` work together: `id` for
 "the same occurrence", `stage` for "an older outcome after a newer one".
+A host that routes an event by hand asks `Hub::first_report`, and must not
+also `publish` or `apply` the same event.
 
 The envelope follows [CloudEvents](https://cloudevents.io/) where it can, with
 its own names:

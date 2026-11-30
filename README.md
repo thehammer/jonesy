@@ -89,7 +89,7 @@ Three details that keep sources simple:
   tells a repeated `(source, id)` on a subject once, to no observer and no
   claim; no id, no dedupe. The hub remembers the newest 4096 in memory only. A
   claim made after the first report does not hear a repeat, so a source that
-  re-reports a standing state for late claimers leaves the id empty.
+  re-reports a standing state for late claimers leaves the id empty. A host that routes an event by hand asks `Hub::first_report`, and must not also `publish` or `apply` the same event.
 - **Claims about another subject.** An actor that follows a pull request
   because its job opened it claims the pull request *about* the job, and the
   merge is told as a change of the job, in the job's element.

@@ -353,6 +353,64 @@ fn the_hub_remembers_only_the_newest_ids() {
 }
 
 #[test]
+fn a_host_that_routes_by_hand_is_told_the_first_report_once() {
+    let mut r = Rig::new();
+    let event = reported("code", "code://acme/1", Some("d1"));
+    assert!(r.hub.first_report(&event));
+    assert!(!r.hub.first_report(&event));
+    assert!(r
+        .hub
+        .first_report(&reported("code", "code://acme/2", Some("d1"))));
+    assert!(r
+        .hub
+        .first_report(&reported("other", "code://acme/1", Some("d1"))));
+}
+
+#[test]
+fn an_event_without_an_id_is_always_a_first_report_and_is_not_remembered() {
+    let mut r = Rig::new();
+    r.claim(Claim::new(A, "code://acme/1"));
+    let event = reported("code", "code://acme/1", None);
+    assert!(r.hub.first_report(&event));
+    assert!(r.hub.first_report(&event));
+    assert_eq!(r.hub.publish(&mut r.host, &event, r.now), 1);
+}
+
+#[test]
+fn asking_first_and_then_publishing_the_same_event_publishes_nothing() {
+    let mut r = Rig::new();
+    r.claim(Claim::new(A, "code://acme/1"));
+    let event = reported("code", "code://acme/1", Some("d1"));
+    assert!(r.hub.first_report(&event));
+    assert_eq!(r.hub.publish(&mut r.host, &event, r.now), 0);
+    r.after(10 * WINDOW_QUIET_MS);
+    assert!(r.sent.is_empty());
+}
+
+#[test]
+fn publishing_first_and_then_asking_says_it_is_a_repeat() {
+    let mut r = Rig::new();
+    r.claim(Claim::new(A, "code://acme/1"));
+    let event = reported("code", "code://acme/1", Some("d1"));
+    assert_eq!(r.hub.publish(&mut r.host, &event, r.now), 1);
+    assert!(!r.hub.first_report(&event));
+}
+
+#[test]
+fn first_report_forgets_the_oldest_like_publish() {
+    let mut r = Rig::new();
+    let ask = |r: &mut Rig, n: usize| {
+        r.hub
+            .first_report(&reported("code", "code://acme/1", Some(&format!("id{n}"))))
+    };
+    for n in 0..=MAX_SEEN_IDS {
+        assert!(ask(&mut r, n));
+    }
+    assert!(ask(&mut r, 0), "the oldest was forgotten");
+    assert!(!ask(&mut r, MAX_SEEN_IDS), "the newest is still held");
+}
+
+#[test]
 fn an_event_without_an_id_reads_and_writes_as_before() {
     let plain = r#"{"source":"s","kind":"k","subject":"x://1","time_ms":3}"#;
     let event: Event = serde_json::from_str(plain).unwrap();
