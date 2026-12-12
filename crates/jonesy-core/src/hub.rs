@@ -377,6 +377,26 @@ impl Hub {
         out
     }
 
+    /// `actor`'s session started (see [`Delivery::session_started`]), in every
+    /// lane.
+    pub fn session_started<H: Host<EventItem>>(
+        &mut self,
+        host: &mut H,
+        actor: &str,
+        now: i64,
+    ) -> Vec<LaneEffect> {
+        let mut out = Vec::new();
+        for (name, delivery) in self.each_lane() {
+            for effect in delivery.session_started(host, actor, now) {
+                out.push(LaneEffect {
+                    lane: name.to_owned(),
+                    effect,
+                });
+            }
+        }
+        out
+    }
+
     /// The set of actors was pushed (see [`Delivery::on_registry`]): true of
     /// an actor in every lane.
     pub fn on_registry<H: Host<EventItem>>(

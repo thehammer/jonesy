@@ -978,6 +978,33 @@ impl<I: Item> Delivery<I> {
 // ── turns ───────────────────────────────────────────────────────────────────
 
 impl<I: Item> Delivery<I> {
+    /// `actor`'s session started. What was held because the session was not
+    /// running goes now, unless the actor is Quiet: then it waits for a turn,
+    /// as Quiet always does. Any other hold is left as it is.
+    pub fn session_started<H: Host<I>>(
+        &mut self,
+        host: &mut H,
+        actor: &str,
+        now: i64,
+    ) -> Vec<Effect> {
+        let Some(record) = self.actors.get(actor) else {
+            return Vec::new();
+        };
+        if record.bucket.hold.map(|h| h.reason) != Some(HoldReason::SessionNotRunning) {
+            return Vec::new();
+        }
+        if record.mode == Some(Level::Quiet) {
+            self.hold(host, actor, HoldReason::Quiet, now);
+            return Vec::new();
+        }
+        let effects: Vec<Effect> = self
+            .attempt(host, actor, Trigger::Window, now)
+            .into_iter()
+            .collect();
+        self.touch();
+        effects
+    }
+
     /// A turn event from `actor`'s session.
     pub fn on_turn<H: Host<I>>(
         &mut self,

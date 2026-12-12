@@ -460,6 +460,121 @@ fn an_actor_without_a_session_holds_until_its_next_turn_starts() {
     assert_eq!(r.fresh(), ["s1=done"]);
 }
 
+impl Rig {
+    fn session_started(&mut self, actor: &str) {
+        let effects = self.d.session_started(&mut self.host, actor, self.now);
+        self.run(effects);
+    }
+
+    /// A due item held because the session is not running.
+    fn held_for_a_missing_session(&mut self, subject: &str) {
+        self.session = Session::Gone;
+        self.change(A, subject, "done", true);
+        self.after(WINDOW_QUIET_MS);
+        assert_eq!(
+            self.status(subject),
+            (Status::Held, Some(Reason::SessionNotRunning))
+        );
+    }
+}
+
+#[test]
+fn an_actor_held_because_its_session_was_not_running_receives_its_items_when_the_session_starts() {
+    let mut r = Rig::new();
+    r.held_for_a_missing_session("s1");
+    r.session = Session::Idle;
+    r.session_started(A);
+    assert_eq!(r.fresh(), ["s1=done"]);
+    assert_eq!(r.status("s1"), (Status::Told, None));
+}
+
+#[test]
+fn a_quiet_actor_held_because_its_session_was_not_running_still_waits_for_a_turn() {
+    let mut r = Rig::new();
+    r.held_for_a_missing_session("s1");
+    r.d.set_actor_mode(&mut r.host, A, Level::Quiet, r.now);
+    r.session = Session::Idle;
+    r.session_started(A);
+    assert!(r.sent.is_empty());
+    assert_eq!(r.status("s1"), (Status::Held, Some(Reason::Quiet)));
+    r.user_turn(A);
+    assert_eq!(r.fresh(), ["s1=done"]);
+}
+
+#[test]
+fn a_session_start_does_not_lift_a_cap_or_loop_guard_hold() {
+    let mut r = Rig::new();
+    for k in 0..MAX_EVENT_TURNS_PER_HOUR {
+        r.change(A, &format!("c{k}"), "done", true);
+        r.after(WINDOW_QUIET_MS);
+        r.event_turn(A);
+    }
+    r.change(A, "over", "done", true);
+    r.after(WINDOW_QUIET_MS);
+    assert_eq!(r.status("over"), (Status::Held, Some(Reason::Cap)));
+    let sent = r.sent.len();
+    r.session_started(A);
+    assert_eq!(r.sent.len(), sent);
+    assert_eq!(r.status("over"), (Status::Held, Some(Reason::Cap)));
+
+    let mut r = Rig::new();
+    for k in 0..CHAIN_LIMIT {
+        r.change(A, &format!("l{k}"), "done", true);
+        r.after(WINDOW_QUIET_MS);
+        let gen = r.sent.last().unwrap().gen;
+        r.turn(
+            A,
+            Turn::Started {
+                author: Author::Event { gen },
+            },
+        );
+        r.d.note_origin(A, None);
+        r.turn(A, Turn::Completed);
+    }
+    r.change(A, "next", "done", true);
+    r.after(WINDOW_QUIET_MS);
+    assert_eq!(r.status("next"), (Status::Held, Some(Reason::LoopGuard)));
+    let sent = r.sent.len();
+    r.session_started(A);
+    assert_eq!(r.sent.len(), sent);
+    assert_eq!(r.status("next"), (Status::Held, Some(Reason::LoopGuard)));
+}
+
+#[test]
+fn a_session_start_with_nothing_held_does_nothing() {
+    let mut r = Rig::new();
+    r.session_started(A);
+    assert!(r.sent.is_empty());
+    r.change(A, "s1", "done", true);
+    r.session_started(A);
+    assert!(r.sent.is_empty(), "a window still open is left to close");
+    r.session_started("nobody");
+    assert!(r.sent.is_empty());
+    r.after(WINDOW_QUIET_MS);
+    assert_eq!(r.fresh(), ["s1=done"]);
+}
+
+#[test]
+fn starting_twice_delivers_once() {
+    let mut r = Rig::new();
+    r.held_for_a_missing_session("s1");
+    r.session = Session::Idle;
+    r.session_started(A);
+    r.session_started(A);
+    assert_eq!(r.fresh(), ["s1=done"]);
+}
+
+#[test]
+fn a_closed_actor_is_not_delivered_to_on_start() {
+    let mut r = Rig::new();
+    r.held_for_a_missing_session("s1");
+    r.d.on_registry(&mut r.host, &[], &[A.to_owned()], r.now);
+    r.session = Session::Idle;
+    r.session_started(A);
+    assert!(r.sent.is_empty());
+    assert_eq!(r.status("s1"), (Status::NotSent, Some(Reason::ActorClosed)));
+}
+
 #[test]
 fn deliveries_wait_while_the_actor_runs_an_event_turn_and_go_when_it_ends() {
     let mut r = Rig::new();

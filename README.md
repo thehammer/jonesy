@@ -103,7 +103,7 @@ Decides when an actor hears about a change, given what its session is doing:
 | idle | wakes it with one message when the batch window closes |
 | busy | queues one message behind the turn, merging later news into it |
 | in a turn an event began | waits for that turn to end |
-| not running | holds until its next turn starts; never starts a session |
+| not running | holds until its next turn starts, or until the host reports the session started with `session_started` (unless the actor is quiet); never starts a session |
 
 On top of that: batch windows (30 s quiet, 2 min maximum), a `wake` / `quiet`
 / `off` level per actor and per subject, an hourly cap on event-started turns,

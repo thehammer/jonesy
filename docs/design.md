@@ -252,7 +252,7 @@ decides when it is handed to the actor's session.
 | idle | wakes it with one message when the batch window closes |
 | busy | queues one message behind the turn; later news replaces it with a merged one that holds what waits and the new items, never what was already written |
 | in a turn an event began | waits for that turn to end |
-| not running | holds until its next turn starts; never starts a session to deliver |
+| not running | holds until its next turn starts, or until the host reports a session start with `session_started` (unless the actor is quiet); never starts a session to deliver |
 
 The rules, each a test in `crates/jonesy-core/tests/delivery.rs`:
 
