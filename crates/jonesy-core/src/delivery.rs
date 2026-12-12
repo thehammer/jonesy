@@ -724,7 +724,8 @@ impl<I: Item> Delivery<I> {
         };
         let max_ride_along = self.policy.max_ride_along;
         let bucket = &mut self.actor(actor).bucket;
-        if !bucket.add_keeping(snapshot, state, due, now, max_ride_along) {
+        let quiet = level == Level::Quiet;
+        if !bucket.add_at_level(snapshot, state, due, quiet, now, max_ride_along) {
             // Already waiting with this state (a restart's re-check): it keeps
             // its window or hold, and no window opens for it again.
             return;
@@ -978,6 +979,36 @@ impl<I: Item> Delivery<I> {
 // ── turns ───────────────────────────────────────────────────────────────────
 
 impl<I: Item> Delivery<I> {
+    /// `actor`'s session started. What was held because the session was not
+    /// running goes now if something due would itself wake the actor. If the
+    /// actor is Quiet, or everything due is Quiet for its subject, it waits
+    /// for a turn, as Quiet always does; Quiet items ride along with a
+    /// delivery that does go. Any other hold is left as it is.
+    pub fn session_started<H: Host<I>>(
+        &mut self,
+        host: &mut H,
+        actor: &str,
+        now: i64,
+    ) -> Vec<Effect> {
+        let Some(record) = self.actors.get(actor) else {
+            return Vec::new();
+        };
+        if record.bucket.hold.map(|h| h.reason) != Some(HoldReason::SessionNotRunning) {
+            return Vec::new();
+        }
+        // Nothing due that would itself wake: the actor is Quiet, or every due
+        // item is Quiet for its subject. Those wait for a turn, as always.
+        if record.bucket.has_due()
+            && (record.mode == Some(Level::Quiet) || !record.bucket.has_waking())
+        {
+            self.hold(host, actor, HoldReason::Quiet, now);
+            return Vec::new();
+        }
+        self.attempt(host, actor, Trigger::Window, now)
+            .into_iter()
+            .collect()
+    }
+
     /// A turn event from `actor`'s session.
     pub fn on_turn<H: Host<I>>(
         &mut self,

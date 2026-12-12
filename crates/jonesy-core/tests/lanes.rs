@@ -56,6 +56,8 @@ struct Rig {
     sent: Vec<Sent>,
     /// What the pretend session does with a message: wake, or queue it.
     busy: bool,
+    /// No session is running: every delivery comes back unplaced.
+    gone: bool,
 }
 
 impl Rig {
@@ -68,6 +70,7 @@ impl Rig {
             now: 0,
             sent: Vec::new(),
             busy: false,
+            gone: false,
         };
         r.hub.apply(
             &mut r.host,
@@ -91,13 +94,15 @@ impl Rig {
                     gen,
                     fresh,
                 });
-                let outcome = if self.busy {
-                    Outcome::Queued
+                let outcome = if self.gone {
+                    None
+                } else if self.busy {
+                    Some(Outcome::Queued)
                 } else {
-                    Outcome::Woke
+                    Some(Outcome::Woke)
                 };
                 self.hub
-                    .delivered(&mut self.host, &actor, &lane, gen, Some(outcome), self.now);
+                    .delivered(&mut self.host, &actor, &lane, gen, outcome, self.now);
             }
         }
     }
@@ -319,6 +324,7 @@ fn what_a_lane_keeps_is_its_own_and_comes_back_into_that_lane() {
         now: r.now,
         sent: Vec::new(),
         busy: true,
+        gone: false,
     };
     r2.turn(
         None,
@@ -349,6 +355,7 @@ fn a_policy_changes_the_window_and_the_default_is_the_documented_one() {
         now: 0,
         sent: Vec::new(),
         busy: false,
+        gone: false,
     };
     r.hub.apply(
         &mut r.host,
@@ -360,4 +367,41 @@ fn a_policy_changes_the_window_and_the_default_is_the_documented_one() {
     assert!(r.sent.is_empty());
     r.after(SEC);
     assert_eq!(r.sent.len(), 1);
+}
+
+#[test]
+fn a_session_start_releases_every_lane_held_for_that_actor() {
+    let mut r = Rig::new();
+    r.hub.apply(
+        &mut r.host,
+        vec![Signal::Claim(Claim::new("actor-b", "other://*"))],
+        0,
+    );
+    r.gone = true;
+    r.event("jobs://j1", "done");
+    r.event("terminal://t1", "output");
+    r.event("other://o1", "done");
+    r.after(WINDOW_QUIET_MS);
+    let held = r.sent.len();
+    assert_eq!(held, 3, "each lane tried once and came back");
+    for s in ["jobs://j1", "terminal://t1", "other://o1"] {
+        assert_eq!(
+            r.host.0[s],
+            (Status::Held, Some(Reason::SessionNotRunning)),
+            "{s}"
+        );
+    }
+
+    r.gone = false;
+    let effects = r.hub.session_started(&mut r.host, A, r.now);
+    r.run(effects);
+    assert_eq!(r.in_lane(MAIN_LANE).len(), 3, "one more in the main lane");
+    assert_eq!(r.in_lane(TERM).len(), 2, "and one in the terminal lane");
+    assert_eq!(r.host.0["jobs://j1"], (Status::Told, None));
+    assert_eq!(r.host.0["terminal://t1"], (Status::Told, None));
+    assert_eq!(
+        r.host.0["other://o1"],
+        (Status::Held, Some(Reason::SessionNotRunning)),
+        "another actor's item is untouched"
+    );
 }
