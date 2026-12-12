@@ -102,6 +102,23 @@ pub struct Pending<I> {
     pub due: bool,
     /// When its latest change arrived.
     pub updated_ms: i64,
+    /// It is due, but only at a level that never wakes (the subject is
+    /// Quiet, or the actor was): it goes behind a turn, or rides along with a
+    /// delivery that does wake. Kept so that a hold that no longer says
+    /// "Quiet" does not forget it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quiet: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Whether two merged changes of one subject, each `(due, quiet)`, leave it
+/// due only at a level that never wakes.
+fn merged_quiet(a: (bool, bool), b: (bool, bool)) -> bool {
+    let wakes = |(due, quiet): (bool, bool)| due && !quiet;
+    (a.0 || b.0) && !wakes(a) && !wakes(b)
 }
 
 /// Items in a message handed to the session and not yet written.
@@ -111,6 +128,9 @@ pub struct InFlight<I> {
     pub item: I,
     pub due: bool,
     pub at_ms: i64,
+    /// As [`Pending::quiet`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quiet: bool,
     /// Already counted as told (the message woke an idle session at once).
     #[serde(default)]
     pub told: bool,
@@ -123,6 +143,7 @@ impl<I> From<InFlight<I>> for Pending<I> {
             item: f.item,
             due: f.due,
             updated_ms: f.at_ms,
+            quiet: f.quiet,
         }
     }
 }
@@ -194,6 +215,7 @@ impl<I> Bucket<I> {
                     item: f(p.item),
                     due: p.due,
                     updated_ms: p.updated_ms,
+                    quiet: p.quiet,
                 })
                 .collect(),
             window: self.window,
@@ -206,6 +228,7 @@ impl<I> Bucket<I> {
                     item: f(x.item),
                     due: x.due,
                     at_ms: x.at_ms,
+                    quiet: x.quiet,
                     told: x.told,
                 })
                 .collect(),
@@ -249,6 +272,11 @@ impl<I> Bucket<I> {
     /// Is any item due?
     pub fn has_due(&self) -> bool {
         self.items.iter().any(|p| p.due)
+    }
+
+    /// Is any item due at a level that wakes (not Quiet)?
+    pub fn has_waking(&self) -> bool {
+        self.items.iter().any(|p| p.due && !p.quiet)
     }
 
     /// Items in flight that were not yet told.
@@ -318,6 +346,20 @@ impl<I: Item> Bucket<I> {
         now: i64,
         max_ride_along: usize,
     ) -> bool {
+        self.add_at_level(snapshot, state, due, false, now, max_ride_along)
+    }
+
+    /// [`add_keeping`](Self::add_keeping), where `quiet` says the change is
+    /// due only at a level that never wakes.
+    pub fn add_at_level(
+        &mut self,
+        snapshot: I,
+        state: I::State,
+        due: bool,
+        quiet: bool,
+        now: i64,
+        max_ride_along: usize,
+    ) -> bool {
         let changed = match self
             .items
             .iter_mut()
@@ -330,6 +372,7 @@ impl<I: Item> Bucket<I> {
                     p.item.states_mut().push(state);
                 }
                 p.item.refresh(snapshot);
+                p.quiet = merged_quiet((p.due, p.quiet), (due, quiet));
                 p.due |= due;
                 p.updated_ms = now;
                 !repeat || appends
@@ -341,6 +384,7 @@ impl<I: Item> Bucket<I> {
                     item,
                     due,
                     updated_ms: now,
+                    quiet: due && quiet,
                 });
                 true
             }
@@ -362,6 +406,7 @@ impl<I: Item> Bucket<I> {
                 item: p.item,
                 due: p.due,
                 at_ms: now,
+                quiet: p.quiet,
                 told: false,
             });
         }
@@ -409,6 +454,7 @@ impl<I: Item> Bucket<I> {
             {
                 let n = newer.remove(at);
                 absorb(&mut older.item, n.item);
+                older.quiet = merged_quiet((older.due, older.quiet), (n.due, n.quiet));
                 older.due |= n.due;
                 older.at_ms = n.at_ms;
             }
@@ -440,6 +486,7 @@ impl<I: Item> Bucket<I> {
                     let mut states = back.item.states().to_vec();
                     append_states(&mut states, p.item.states());
                     *p.item.states_mut() = states;
+                    p.quiet = merged_quiet((p.due, p.quiet), (back.due, back.quiet));
                     p.due |= back.due;
                     p.item.keep_older(back.item);
                 }

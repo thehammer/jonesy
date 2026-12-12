@@ -252,7 +252,7 @@ decides when it is handed to the actor's session.
 | idle | wakes it with one message when the batch window closes |
 | busy | queues one message behind the turn; later news replaces it with a merged one that holds what waits and the new items, never what was already written |
 | in a turn an event began | waits for that turn to end |
-| not running | holds until its next turn starts, or until the host reports a session start with `session_started` (unless the actor is quiet); never starts a session to deliver |
+| not running | holds until its next turn starts, or until the host reports a session start with `session_started`. A start sends what is held only if something due would itself wake the actor: when the actor is quiet, or everything due is quiet for its subject, it still waits for a turn, and a quiet item rides along with one that wakes. A start never lifts a cap, loop-guard or busy hold; never starts a session to deliver |
 
 The rules, each a test in `crates/jonesy-core/tests/delivery.rs`:
 
